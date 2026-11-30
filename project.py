@@ -1444,12 +1444,18 @@ def clip_prompt(project, clip):
     return compose_prompt(style, action, **fields)
 
 
-def still_node(asset, backdrop=None, fit=None):
-    """Load a picture. backdrop "white" lays a transparent one on white; fit (width, height) shows it whole at that size."""
+def still_node(asset, backdrop=None, fit=None, matte=None):
+    """Load a picture. backdrop "white" lays a transparent one on white; fit (width, height) shows it whole at that size.
+
+    matte, a link to a loaded background removal model, cuts a plate on a dark backdrop (see sprite.still); the
+    node asks for it only then.
+    """
     file = "%s/%s" % (asset["subfolder"], asset["file"]) if asset.get("subfolder") else asset["file"]
     inputs = {"file": file}
     if backdrop:
         inputs["backdrop"] = backdrop
+        if matte:
+            inputs["bg_model"] = matte
     if fit:
         inputs["width"], inputs["height"] = int(fit[0]), int(fit[1])
     return {"class_type": "H3LoadStill", "inputs": inputs}
@@ -2370,6 +2376,11 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
     # black and the take fades from black to the white the prompt asks for. A pinned picture of another shape than
     # the canvas (a portrait picture on a square canvas) is shown whole, where it would be cropped to fill it.
     sprite_still = dict(backdrop=sprite_backdrop(project, clip)) if config else {}
+    # The sheet's matte loader (212, added below) also cuts plates on a dark backdrop; loaded once for both.
+    plate_matte = sprite.matte_model(available) if config and config.get("cutout") != "edge" else None
+    if plate_matte:
+        graph["212"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": plate_matte}}
+        sprite_still["matte"] = ["212", 0]
     sprite_pin = dict(sprite_still, fit=(size["width"], size["height"])) if config else {}
     if first:
         graph["40"] = still_node(first, **sprite_pin)
@@ -6480,6 +6491,11 @@ def plan_sprite_pose_fix(project, folder, clip, take, pose_index, prompt, mask_a
         "ref_image_size": "match",
     }
     sprite_still = dict(backdrop=backdrop_name)
+    matte = sprite.matte_model(available) if sheet.get("cutout") == "foreground model" else None
+    if matte:
+        # Loaded once: it cuts the frame below and, when one stands on a dark backdrop, the pictures.
+        graph["22"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": matte}}
+        sprite_still["matte"] = ["22", 0]
     ref_idx = 0
     for _, pictures in shown:
         for asset in pictures:
@@ -6528,9 +6544,7 @@ def plan_sprite_pose_fix(project, folder, clip, take, pose_index, prompt, mask_a
         "image": ["16", 0], "batch_index": local_frame, "length": 1}}
 
     out_image = ["17", 0]
-    matte = sprite.matte_model(available) if sheet.get("cutout") == "foreground model" else None
     if matte:
-        graph["22"] = {"class_type": "LoadBackgroundRemovalModel", "inputs": {"bg_removal_name": matte}}
         graph["23"] = {"class_type": "RemoveBackground", "inputs": {"bg_removal_model": ["22", 0], "image": ["17", 0]}}
         defringe_in = {"images": ["17", 0], "mask": ["23", 0]}
         if sheet.get("alpha") == "hard":

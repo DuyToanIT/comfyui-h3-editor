@@ -399,14 +399,31 @@ class H3LoadStill(io.ComfyNode):
                 io.Int.Input("width", default=0, min=0, max=8192, optional=True,
                              tooltip="With height, fit the whole picture inside this size and fill the rest. 0 leaves the picture as it is."),
                 io.Int.Input("height", default=0, min=0, max=8192, optional=True),
-            ],
+            ] + ([io.BackgroundRemoval.Input("bg_model", optional=True, lazy=True,
+                                             tooltip="A foreground matte model (BiRefNet). Loaded only for a picture on a dark "
+                                                     "backdrop moved to another colour, where line art and dark clothes share "
+                                                     "the backdrop's colour.")]
+                 if hasattr(io, "BackgroundRemoval") else []),
             outputs=[io.Image.Output(display_name="image")],
         )
 
     @classmethod
-    def execute(cls, file, backdrop="none", width=0, height=0) -> io.NodeOutput:
+    def check_lazy_status(cls, file, backdrop="none", width=0, height=0, bg_model=None):
+        if bg_model is not None or backdrop == "none":
+            return []
         with Image.open(output_file(file)) as image:
-            image = sprite.still(ImageOps.exif_transpose(image), backdrop, width, height)
+            return ["bg_model"] if sprite.plate_move(ImageOps.exif_transpose(image), backdrop) == "matte" else []
+
+    @classmethod
+    def execute(cls, file, backdrop="none", width=0, height=0, bg_model=None) -> io.NodeOutput:
+        def matte(picture):
+            rgb = torch.from_numpy(np.asarray(picture.convert("RGB"), dtype=np.float32) / 255.0)[None]
+            mask = bg_model.encode_image(rgb).detach().float().cpu().numpy()
+            return mask.reshape(mask.shape[-2:]) if mask.ndim > 2 else mask
+
+        with Image.open(output_file(file)) as image:
+            image = sprite.still(ImageOps.exif_transpose(image), backdrop, width, height,
+                                 matte=matte if bg_model is not None else None)
         pixels = np.array(image).astype(np.float32) / 255.0
         return io.NodeOutput(torch.from_numpy(pixels)[None])
 

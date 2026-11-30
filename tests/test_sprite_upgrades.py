@@ -349,6 +349,16 @@ class SpriteEfficiencyPinningAndViewRoutingTest(unittest.TestCase):
         self.assertEqual(graph["50"]["inputs"], {"file": "refs/plate_NE.png", "backdrop": "white"})
         # A clip that is not a sprite loads its pictures as before.
         self.assertEqual(project.still_node(pin), {"class_type": "H3LoadStill", "inputs": {"file": "refs/plate_NE.png"}})
+        # With BiRefNet installed, the sheet's loader is offered to the pictures too; each asks for it only when it
+        # stands on a dark backdrop (see sprite.plate_move).
+        files = {sprite.MATTE_PREFIX + "birefnet.safetensors"}
+        _, graph = project.plan_render(self.proj, "HeroKit", self.clip["id"], "draft", seed=3, available=files)
+        self.assertEqual(graph["212"]["inputs"]["bg_removal_name"], "birefnet.safetensors")
+        for node in ("40", "41", "50"):
+            self.assertEqual(graph[node]["inputs"]["bg_model"], ["212", 0])
+        project.update_clip(self.proj, self.clip["id"], {"sprite": {"cutout": "edge"}})
+        _, graph = project.plan_render(self.proj, "HeroKit", self.clip["id"], "draft", seed=3, available=files)
+        self.assertNotIn("bg_model", graph["40"]["inputs"])
 
         cutout = Image.new("RGBA", (256, 384), (0, 0, 0, 0))
         ImageDraw.Draw(cutout).rectangle((100, 20, 150, 370), fill=(20, 20, 80, 255))
@@ -655,6 +665,38 @@ class CutoutTest(unittest.TestCase):
         self.assertEqual(sprite.still(plate, "white").tobytes(), plate.tobytes())
         self.assertEqual(sprite.still(plate, "none").tobytes(), plate.tobytes())
         self.assertEqual(sprite.still(out, "green").tobytes(), out.tobytes())
+
+    def test_a_picture_on_black_is_cut_by_its_matte_and_keeps_dark_clothes_and_line_art(self):
+        plate = Image.new("RGB", (256, 384), "black")
+        draw = ImageDraw.Draw(plate)
+        draw.rectangle((70, 60, 180, 300), fill="#d8c8b0")    # a light body
+        draw.rectangle((80, 150, 170, 260), fill="black")     # a black jacket, as dark as the backdrop
+        draw.line((90, 80, 160, 80), fill="black", width=2)   # a stroke of line art
+        draw.rectangle((115, 270, 135, 300), fill="black")    # the gap between the legs, open at the feet
+        draw.rectangle((115, 300, 135, 384), fill="black")
+        self.assertEqual(sprite.plate_move(plate, "green"), "matte")
+        self.assertEqual(sprite.plate_move(plate.convert("RGBA"), "green"), None)
+        self.assertEqual(sprite.plate_move(Image.new("RGB", (64, 64), "white"), "green"), "key")
+        self.assertEqual(sprite.plate_move(Image.new("RGB", (64, 64), "white"), "white"), None)
+
+        body = np.zeros((384, 256), dtype=np.float32)
+        body[60:301, 70:181] = 1
+        body[270:301, 115:136] = 0                            # the matte knows the gap is not the subject
+        seen = []
+        out = sprite.still(plate, "green", matte=lambda im: seen.append(im.size) or body)
+        self.assertEqual(seen, [(256, 384)])
+        green = sprite.BACKDROPS["green"]
+        for spot in ((5, 5), (125, 285)):
+            self.assertEqual(out.getpixel(spot), green, spot)
+        self.assertEqual(out.getpixel((125, 200)), (0, 0, 0))   # the jacket stays
+        self.assertEqual(out.getpixel((125, 80)), (0, 0, 0))    # the line stays
+        self.assertEqual(out.getpixel((100, 100)), (0xd8, 0xc8, 0xb0))
+        # Without a matte the colour key alone takes the jacket as backdrop, as it always has.
+        self.assertEqual(sprite.still(plate, "green").getpixel((125, 200)), green)
+        # A white plate is still cut by its colour: the matte is not asked for.
+        white = Image.new("RGB", (64, 64), "white")
+        ImageDraw.Draw(white).rectangle((20, 20, 44, 60), fill="#5a3621")
+        sprite.still(white, "green", matte=lambda im: self.fail("a white plate needs no matte"))
 
     def test_a_named_animation_is_a_gesture_unless_marked_as_a_loop(self):
         named = {"direction": "E", "motion": "prompt", "animation": "Walk"}

@@ -32,6 +32,9 @@ BACKDROPS = {"white": (255, 255, 255), "green": (0, 177, 64), "blue": (0, 71, 18
 # How far from its backdrop's colour a reference plate's pixels still count as backdrop when the plate is
 # moved to another colour: plates are often enlarged, and a gap between the legs is then a pale blend.
 PLATE_REACH = .09
+# A plate whose backdrop is this dark (its brightest channel) shares its colour with line art, dark clothes and
+# lashes: colour alone cannot cut it, so a foreground matte decides the subject (see `still`).
+DARK_PLATE = .3
 BACKDROP_WORDS = {"white": "pure white", "green": "a flat solid chroma key green background",
                   "blue": "a flat solid chroma key blue background"}
 # How far towards the backdrop (or, mirrored, the subject) a patch must lie for depth to decide about it.
@@ -242,15 +245,33 @@ def heading_matched(pictures, direction):
     return bool(view) and normalize_view(view) == HEADING_VIEW.get(direction)
 
 
-def still(image, backdrop="none", width=0, height=0):
+def plate_move(image, backdrop):
+    """How a picture is cut out to stand on this backdrop colour: None when it is not moved (transparent, on a
+    scene, or already on that colour), "key" for a plate cut by its backdrop's colour, "matte" for a plate on a
+    dark backdrop, which needs a foreground matte."""
+    import numpy as np
+
+    colour = BACKDROPS.get(backdrop)
+    if not colour or image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
+        return None
+    rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
+    ground, _, flat = globals()["backdrop"](rgb)
+    if not flat or float(np.abs(ground - np.asarray(colour, dtype=np.float32) / 255).max()) <= .08:
+        return None
+    return "matte" if float(ground.max()) < DARK_PLATE else "key"
+
+
+def still(image, backdrop="none", width=0, height=0, matte=None):
     """A reference picture as RGB, standing on a backdrop colour, with the whole picture fitted inside a canvas.
 
     Dropping the transparency of a cutout leaves it on black, and a take drawn on white then fades from black
     to white: a transparent picture is laid on the backdrop. A picture already drawn on another flat colour
     (a white plate for a take on green) is cut out of it and moved, the regions it encloses included, since
-    the model copies a sliver of the old backdrop between the legs onto every frame. A pinned frame of another
-    shape than the canvas is cropped to fill it, which cuts the head and feet off a portrait picture on a
-    square canvas; fitted, the rest is filled with the backdrop or the picture's own border colour.
+    the model copies a sliver of the old backdrop between the legs onto every frame. On a dark plate the
+    backdrop's colour is also the colour of line art, dark clothes and lashes, so `matte`, when given (a
+    function from the picture to a foreground matte, 0..1), decides the subject there. A pinned frame of
+    another shape than the canvas is cropped to fill it, which cuts the head and feet off a portrait picture
+    on a square canvas; fitted, the rest is filled with the backdrop or the picture's own border colour.
     """
     import numpy as np
     from PIL import Image
@@ -262,10 +283,12 @@ def still(image, backdrop="none", width=0, height=0):
         if image.mode in ("RGBA", "LA", "PA") or "transparency" in image.info:
             rgba = image.convert("RGBA")
         else:
-            rgb = np.asarray(image.convert("RGB"), dtype=np.float32) / 255
-            ground, _, flat = globals()["backdrop"](rgb)
-            moved = flat and float(np.abs(ground - np.asarray(colour, dtype=np.float32) / 255).max()) > .08
-            rgba = with_matte(image, pockets=True, reach=PLATE_REACH) if moved else None
+            move = plate_move(image, backdrop)
+            if move == "matte" and matte is not None:
+                # The matte cuts the gaps between limbs too: no pockets, which would take dark lashes and clothes.
+                rgba = with_matte(image, matte(image), reach=PLATE_REACH)
+            else:
+                rgba = with_matte(image, pockets=True, reach=PLATE_REACH) if move else None
         if rgba is not None:
             image = Image.new("RGBA", rgba.size, colour + (255,))
             image.alpha_composite(rgba)
