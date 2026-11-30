@@ -610,7 +610,10 @@ def backdrop_key(rgb, ground, noise, subject=None, pockets=False, depth=None, re
             area = ndi.sum(np.ones_like(dist), labels, index)
             take = np.zeros(count + 1, dtype=bool)
             if pockets:
-                take[1:] = (area >= max(8, core.size // 12000)) & (ndi.mean(dist, labels, index) <= flatness)
+                # A gap between limbs is thick; a stroke of line art in the backdrop's colour (black lines
+                # on a black plate) is thin, however long, and survives as the subject's own.
+                thick = ndi.maximum(ndi.binary_erosion(labels > 0, iterations=2), labels, index) > 0
+                take[1:] = (area >= max(8, core.size // 12000)) & (ndi.mean(dist, labels, index) <= flatness) & thick
             if far is not None:
                 side = ndi.median(far, labels, index)
                 take[1:] = (take[1:] & (side > 1 - DEPTH_CLEAR)) | ((area >= 8) & (side >= DEPTH_CLEAR))
@@ -634,8 +637,46 @@ def backdrop_key(rgb, ground, noise, subject=None, pockets=False, depth=None, re
     key = np.ones_like(dist)
     rim = ndi.binary_dilation(gone, iterations=fade) & ~gone & ~kept
     key[rim] = ((dist[rim] - inner) / .1).clip(0, 1)
+    edge_blend(rgb, ground, gone, kept, key)
     key[gone] = 0
     return key
+
+
+def edge_blend(rgb, ground, gone, kept, key):
+    """Opacity of the antialiased pixels at the backdrop's edge, read as blends of backdrop and subject.
+
+    A ramp on the distance from the backdrop's colour saturates within a few levels, so the blended pixels
+    of a dark outline on white (white, 208, 173, the line at 142) come out opaque and whitish: a light halo
+    once the cutout stands on green. Each of the two pixels next to the backdrop is instead projected on the
+    line from the backdrop's colour to the subject's own colour just inside it. Where that subject colour is
+    close to the backdrop's (a white shirt on white), the projection is noise and the ramp stays. `key` is
+    changed in place.
+    """
+    import numpy as np
+    from scipy import ndimage as ndi
+
+    rows, cols = np.nonzero((~gone).any(axis=1))[0], np.nonzero((~gone).any(axis=0))[0]
+    if not gone.any() or not rows.size:
+        return
+    # Work in the subject's box (plus the band and its source) only: the rest of the frame is backdrop.
+    y0, y1 = max(rows[0] - 6, 0), rows[-1] + 7
+    x0, x1 = max(cols[0] - 6, 0), cols[-1] + 7
+    out, held, pic = gone[y0:y1, x0:x1], kept[y0:y1, x0:x1], rgb[y0:y1, x0:x1]
+    near = ndi.binary_dilation(out, iterations=2)
+    band = near & ~out & ~held
+    source = ndi.binary_dilation(near, iterations=2) & ~near & ~held
+    if not band.any() or not source.any():
+        return
+    weight = ndi.uniform_filter(source.astype(np.float32), 5)
+    by, bx = np.nonzero(band & (weight > 0))
+    subject = np.stack([ndi.uniform_filter(pic[..., c] * source, 5)[by, bx] for c in range(3)], axis=1)
+    subject /= weight[by, bx, None]
+    toward = subject - ground
+    span = (toward * toward).sum(axis=1)
+    sure = np.abs(toward).max(axis=1) >= .15
+    share = ((pic[by, bx] - ground) * toward).sum(axis=1) / np.maximum(span, 1e-6)
+    by, bx = by[sure] + y0, bx[sure] + x0
+    key[by, bx] = np.minimum(key[by, bx], share[sure].clip(0, 1))
 
 
 def with_matte(frame, mask=None, alpha_low=0.12, alpha_high=0.88, key=True, pockets=False, depth=None, reach=None):
