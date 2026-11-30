@@ -5,6 +5,12 @@ What changed in each release of H3 Editor, newest first. Versions follow
 version can change how projects or the API behave, and the entry says so.
 Each release is a tag on GitHub, `v` followed by the version.
 
+## 0.18.1, 2026-11-29
+
+- **Cleaner sprite cutouts: no light halo.** The backdrop key gave the antialiased pixels at a character's edge full opacity, so a dark outline drawn on white came out with a thin light rim once the cutout stood on green or blue, or on a game's own background. The two pixels next to the backdrop are now read as blends of the backdrop and the character's own colour just inside the edge, which gives them their real opacity and colour. This applies to sprite frames and to plates moved to another backdrop, and costs a few milliseconds a frame.
+- **Line art survives on dark plates.** A picture on black moved to another backdrop lost its black outlines, which the gap cleanup took for holes between the limbs. Only patches thick enough to be a gap are taken now.
+- **Plates on a dark backdrop are cut with BiRefNet.** Black clothes and thick lashes on a black plate share the backdrop's colour, and the colour key cut them out. When BiRefNet is installed, a picture on a dark backdrop is now cut by its matte instead. Plates on white and other light colours keep the colour key, and the matte is only loaded when a dark plate needs it. For agents: `H3 Load Still` has an optional lazy `bg_model` input, and sprite renders link it to the sheet's matte loader.
+
 ## 0.18.0, 2026-11-27
 
 - **Single-frame sprite pose fixer (`F`).** Fix one bad pose in a sprite take without re-rendering or disturbing the rest of the cycle. Press **F** (or click **Fix pose**) on any paused pose to open the docked studio bar directly on the zoomed canvas:
