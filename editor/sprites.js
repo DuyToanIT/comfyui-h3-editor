@@ -84,10 +84,29 @@ export function buildAtlasPayload({ tile, customTile = "", fps = "", style = "il
   return payload;
 }
 
+const REFERENCE_WORKFLOWS = {
+  character_sheet: {
+    label: "Character description",
+    placeholder: "Describe the character, outfit and details that should match in each view.",
+    hint: "Build a front view, profile, back view and face close-up on one image.",
+  },
+  environment_sheet: {
+    label: "Location description",
+    placeholder: "Describe the setting, landmarks and lighting that should match from every angle.",
+    hint: "Build a wide view, reverse angle, side angle and location detail on one image.",
+  },
+  camera_layout: {
+    label: "Scene layout",
+    placeholder: "Describe the set, where each subject stands and where the cameras point.",
+    hint: "Build an overhead guide showing subject positions and camera directions.",
+  },
+};
+
 export function buildPropPayload(fields = {}) {
   const kind = fields.kind || "prop";
-  if (!["prop", "state_variant", "turnaround"].includes(kind)) {
-    throw new Error("Choose a prop, state variant, or turnaround workflow.");
+  const reference = Object.hasOwn(REFERENCE_WORKFLOWS, kind);
+  if (!reference && !["prop", "state_variant", "turnaround"].includes(kind)) {
+    throw new Error("Choose an image workflow.");
   }
   const name = String(fields.name || "").trim();
   if (!name) throw new Error("Enter a name for this asset.");
@@ -95,7 +114,10 @@ export function buildPropPayload(fields = {}) {
   if ((kind === "prop" || kind === "state_variant") && !description) {
     throw new Error(kind === "state_variant" ? "Describe the state change." : "Describe the prop to generate.");
   }
-  const size = fields.size || "square";
+  if (reference && !description && !fields.style_ref?.file) {
+    throw new Error("Describe the subject or choose a reference picture.");
+  }
+  const size = fields.size || (reference ? "landscape" : "square");
   if (!CANVASES.includes(size)) throw new Error("Choose a 4 MP square, portrait, or landscape size.");
   const payload = { kind, name, description, size, camera: fields.camera || "rpg" };
   const styleText = String(fields.style || "").trim();
@@ -103,7 +125,7 @@ export function buildPropPayload(fields = {}) {
   if (fields.style_ref?.file) {
     payload.style_ref = { file: fields.style_ref.file, subfolder: fields.style_ref.subfolder || "" };
   }
-  if (fields.base_prop?.file) {
+  if (!reference && fields.base_prop?.file) {
     payload.base_prop = { file: fields.base_prop.file, subfolder: fields.base_prop.subfolder || "" };
   }
   if (kind === "state_variant" && !payload.base_prop) {
@@ -2094,11 +2116,13 @@ export function installSprites(editor) {
   const propTurnaroundOptions = $("spritePropTurnaroundOptions");
   const propStatus = $("spritePropStatus");
   let uploadedBaseAsset = null;
+  let propReferenceAsset = null;
+  let propCastTarget = null;
 
   function castAssetOptions() {
     const out = [];
     const members = [...(project()?.cast || [])];
-    members.sort((a, b) => (a.id === actor ? -1 : b.id === actor ? 1 : 0));
+    members.sort((a, b) => Number(b.id === propCastTarget) - Number(a.id === propCastTarget));
     for (const member of members) {
       for (const [idx, asset] of [member, ...(member.pictures || [])].filter((a) => a?.file).entries()) {
         const tag = asset.view ? " · " + asset.view : idx === 0 ? " · main" : " · #" + (idx + 1);
@@ -2125,31 +2149,41 @@ export function installSprites(editor) {
       if (prev && Array.from(select.options).some((o) => o.value === prev)) select.value = prev;
       else if (select === propStyleRef && assets.length) select.value = JSON.stringify(assets[0].asset);
     };
-    fill(propStyleRef, "None (prompt only)");
+    fill(propStyleRef, "None (prompt only)", propReferenceAsset);
     fill(propBaseRef, "None", uploadedBaseAsset);
   }
 
   function syncPropDialogKind() {
     const kind = propKind.value;
+    const reference = REFERENCE_WORKFLOWS[kind];
     propBaseField.hidden = kind === "prop";
+    $("spritePropBaseSelect").hidden = Boolean(reference);
+    $("spritePropUploadBase").textContent = reference ? "Upload reference…" : "Upload image…";
     propOptions.hidden = kind !== "prop";
     propTurnaroundOptions.hidden = kind !== "turnaround";
     $("spritePropDescLabel").textContent =
-      kind === "state_variant" ? "State change description" :
-      kind === "turnaround" ? "Extra details (optional)" : "Prop description";
-    propDesc.required = kind !== "turnaround";
+      reference?.label || (kind === "state_variant" ? "State change description" :
+      kind === "turnaround" ? "Extra details (optional)" : "Prop description");
+    $("spritePropStyleRefLabel").textContent = reference ? "Reference picture" : "Style reference";
+    propDesc.required = kind === "prop" || kind === "state_variant";
     propDesc.placeholder =
-      kind === "state_variant" ? "Glowing cyan-emerald runes and warm flickering flame inside the lantern." :
+      reference?.placeholder || (kind === "state_variant" ? "Glowing cyan-emerald runes and warm flickering flame inside the lantern." :
       kind === "turnaround" ? "Keep cloak clasp and leather satchel straps consistent." :
-      "Mossy carved stone lantern with weathered roof and iron brackets.";
+      "Mossy carved stone lantern with weathered roof and iron brackets.");
     $("spritePropBaseLabel").textContent =
       kind === "turnaround" ? "Side reference plate (optional, helps back view)" : "Base prop image (required)";
     propName.placeholder =
-      kind === "state_variant" ? "lantern_lit" :
+      reference ? "Reference name" : kind === "state_variant" ? "lantern_lit" :
       kind === "turnaround" ? "hero_back" : "stone_lantern";
+    $("spritePropHint").textContent = reference
+      ? reference.hint + " Add the result to Cast from the gallery."
+      : "Renders at 4 MP or larger with MiniMax-H3-Image. Uses foreground cutout when available.";
   }
 
-  propKind.onchange = syncPropDialogKind;
+  propKind.onchange = () => {
+    syncPropDialogKind();
+    void refreshPropGallery();
+  };
   $("spritePropCancel").onclick = () => propDialog.close();
   $("spritePropUploadBase").onclick = () => $("spritePropBaseFile").click();
   $("spritePropBaseFile").onchange = async (e) => {
@@ -2159,9 +2193,12 @@ export function installSprites(editor) {
     $("spritePropBaseStatus").textContent = "Uploading…";
     try {
       const asset = await editor.uploadPicture(file);
-      uploadedBaseAsset = { file: asset.file, subfolder: asset.subfolder || "" };
+      const entry = { file: asset.file, subfolder: asset.subfolder || "" };
+      const reference = Object.hasOwn(REFERENCE_WORKFLOWS, propKind.value);
+      if (reference) propReferenceAsset = entry;
+      else uploadedBaseAsset = entry;
       populatePropRefs();
-      propBaseRef.value = JSON.stringify(uploadedBaseAsset);
+      (reference ? propStyleRef : propBaseRef).value = JSON.stringify(entry);
       $("spritePropBaseStatus").textContent = "Ready: " + asset.file;
     } catch (error) {
       $("spritePropBaseStatus").textContent = "";
@@ -2172,12 +2209,13 @@ export function installSprites(editor) {
   async function refreshPropGallery() {
     const gallery = $("spritePropGallery");
     if (!gallery || !editor.listProps) return;
+    const reference = Object.hasOwn(REFERENCE_WORKFLOWS, propKind.value);
     gallery.textContent = "Loading…";
     try {
       const { props = [] } = await editor.listProps();
       gallery.replaceChildren();
       if (!props.length) {
-        gallery.textContent = "No props or turnaround plates rendered yet in this project.";
+        gallery.textContent = "No generated images in this project yet.";
         return;
       }
       for (const item of props) {
@@ -2198,7 +2236,7 @@ export function installSprites(editor) {
         nameEl.title = item.file;
         const actions = document.createElement("div");
         actions.className = "sprite-prop-card-actions";
-        if (actor && editor.addPropToCast) {
+        if ((propCastTarget || reference) && editor.addPropToCast) {
           const viewPick = document.createElement("select");
           viewPick.setAttribute("aria-label", "Cast view tag for " + item.file);
           for (const [v, label] of CAST_VIEWS) viewPick.append(new Option(label, v));
@@ -2210,24 +2248,30 @@ export function installSprites(editor) {
           const addBtn = document.createElement("button");
           addBtn.type = "button";
           addBtn.className = "quiet";
-          addBtn.textContent = "+ Cast ref";
+          addBtn.textContent = propCastTarget ? "Add to Cast member" : "Create Cast member";
           addBtn.onclick = () => {
-            editor.addPropToCast(actor, { file: item.file, subfolder: item.subfolder }, viewPick.value || null);
+            editor.addPropToCast(propCastTarget, { file: item.file, subfolder: item.subfolder }, viewPick.value || null);
             populatePropRefs();
             refresh();
           };
-          actions.append(viewPick, addBtn);
+          if (!reference) actions.append(viewPick);
+          else viewPick.value = "";
+          actions.append(addBtn);
         }
         const baseBtn = document.createElement("button");
         baseBtn.type = "button";
         baseBtn.className = "quiet";
-        baseBtn.textContent = "Use as base";
+        baseBtn.textContent = reference ? "Use as reference" : "Use as base";
         baseBtn.onclick = () => {
-          uploadedBaseAsset = { file: item.file, subfolder: item.subfolder };
-          propKind.value = "state_variant";
-          syncPropDialogKind();
+          const entry = { file: item.file, subfolder: item.subfolder };
+          if (reference) propReferenceAsset = entry;
+          else {
+            uploadedBaseAsset = entry;
+            propKind.value = "state_variant";
+            syncPropDialogKind();
+          }
           populatePropRefs();
-          propBaseRef.value = JSON.stringify(uploadedBaseAsset);
+          (reference ? propStyleRef : propBaseRef).value = JSON.stringify(entry);
           $("spritePropBaseStatus").textContent = "Selected: " + item.file;
         };
         const dl = document.createElement("a");
@@ -2240,26 +2284,39 @@ export function installSprites(editor) {
         gallery.append(card);
       }
     } catch {
-      gallery.textContent = "Could not load generated props.";
+      gallery.textContent = "Could not load generated images.";
     }
   }
 
   $("spritePropRefresh").onclick = () => void refreshPropGallery();
-  $("spritePropBtn").onclick = () => {
-    if (!project()) return;
+  function openPropDialog(personId, referenceLab = false) {
+    if (!project() || propDialog.open) return;
+    propCastTarget = personId || null;
     uploadedBaseAsset = null;
+    propReferenceAsset = null;
     $("spritePropBaseStatus").textContent = "";
     propStatus.textContent = "";
-    propSize.value = CANVASES.includes(canvas) ? canvas : "square";
-    if (!$("spritePropStyle").value.trim()) {
+    $("spritePropTitle").textContent = referenceLab ? "Reference Lab" : "Props & plates";
+    propSize.value = referenceLab ? "landscape" : CANVASES.includes(canvas) ? canvas : "square";
+    if (referenceLab) {
+      const person = (project()?.cast || []).find((member) => member.id === personId);
+      propKind.value = "character_sheet";
+      propName.value = person?.name ? (person.name + " sheet").slice(0, propName.maxLength) : "";
+      propDesc.value = person?.description || "";
+      $("spritePropStyle").value = "";
+      propStyleRef.value = "";
+    } else if (!$("spritePropStyle").value.trim()) {
       $("spritePropStyle").value = resolveSpriteStyle(artStylePreset, artStyleCustom);
     }
     populatePropRefs();
+    if (referenceLab && !(project()?.cast || []).some((member) => member.id === personId && member.file)) propStyleRef.value = "";
     syncPropDialogKind();
     void refreshPropGallery();
     propDialog.showModal();
     propName.focus();
-  };
+  }
+
+  $("spritePropBtn").onclick = () => openPropDialog(actor);
 
   $("spritePropForm").onsubmit = async (e) => {
     e.preventDefault();
@@ -2711,5 +2768,6 @@ export function installSprites(editor) {
       refresh();
     }
   };
-  return { refresh, openClip: (clip) => flipMode(true, clip), isOpen: open };
+  return { refresh, openClip: (clip) => flipMode(true, clip), isOpen: open,
+    openReferenceLab: (personId) => openPropDialog(personId, true) };
 }

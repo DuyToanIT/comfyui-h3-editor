@@ -70,6 +70,38 @@ class SpriteCanvasLengthAndTileTest(unittest.TestCase):
 
 
 class H3ImagePropAndTurnaroundTest(unittest.TestCase):
+    def test_reference_sheet_has_four_matching_views_and_keeps_the_layout_background(self):
+        proj = project.new_project("Glade")
+        job, graph = project.plan_prop_render(proj, "Glade", {
+            "kind": "character_sheet",
+            "name": "Keeper",
+            "style_ref": {"file": "keeper.png", "subfolder": "refs"},
+            "description": "Bronze cloak clasp and weathered green coat.",
+        }, seed=45, available={sprite.MATTE_PREFIX + "birefnet.safetensors"})
+        self.assertEqual(job["native_size"], [2496, 1664])
+        self.assertEqual(job["cutout"], "none")
+        conditioning = graph["10"]["inputs"]
+        self.assertEqual(conditioning["images.image_1"], ["41", 0])
+        self.assertEqual(graph["41"]["inputs"]["file"], "refs/keeper.png")
+        for word in ("<Picture 1>", "front", "profile", "back", "face", "Bronze cloak clasp"):
+            self.assertIn(word, conditioning["prompt"])
+        self.assertEqual(graph["25"]["inputs"]["images"], ["16", 0])
+        with self.assertRaises(ValueError):
+            project.plan_prop_render(proj, "Glade", {"kind": "character_sheet", "description": "  "})
+
+    def test_environment_sheet_and_camera_layout_are_distinct_render_workflows(self):
+        proj = project.new_project("Glade")
+        for kind, prompt_detail in (("environment_sheet", "four views of the same location"),
+                                    ("camera_layout", "overhead camera layout")):
+            with self.subTest(kind=kind):
+                job, graph = project.plan_prop_render(proj, "Glade", {
+                    "kind": kind, "description": "A lighthouse overlooking the harbor.",
+                })
+                self.assertIn(prompt_detail, graph["10"]["inputs"]["prompt"])
+                self.assertIn("lighthouse", graph["10"]["inputs"]["prompt"])
+                self.assertEqual(job["native_size"], [2496, 1664])
+                self.assertEqual(graph["25"]["inputs"]["images"], ["16", 0])
+
     def test_native_size_enforces_4mp_floor_and_32px_grid(self):
         self.assertEqual(h3image.resolve_size("square"), (2048, 2048))
         self.assertEqual(h3image.resolve_size("portrait"), (1664, 2496))

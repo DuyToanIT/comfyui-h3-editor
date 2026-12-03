@@ -24,6 +24,7 @@ from . import holds
 from . import style_timeline
 from . import vosr2
 from . import motion_replace
+from . import video_edit
 
 # Why a HyperFlow .gguf cannot load here (the gguf package, which this pack's requirements install),
 # or None. The INT8 safetensors files load either way.
@@ -1330,6 +1331,100 @@ class H3JoinWindow(io.ComfyNode):
         return io.NodeOutput(torch.from_numpy(joined).to(device=prev_images.device, dtype=prev_images.dtype))
 
 
+class H3EditMask(io.ComfyNode):
+    """Build a binary edit mask and prepared canvas (region repaint, close-up crop repaint, or outpaint)
+    for H3ApplyEditMask and H3CompositeSourcePlate."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3EditMask",
+            display_name="H3 Edit Mask",
+            category="MinimaxH3",
+            description="Prepare a source video canvas and binary mask for region repaint, crop repaint, or canvas outpaint.",
+            inputs=[
+                io.Image.Input("source_video"),
+                io.Combo.Input("mode", options=["region", "crop_repaint", "outpaint"], default="region"),
+                io.Float.Input("x", default=0.0, min=0.0, max=1.0, step=0.001, optional=True),
+                io.Float.Input("y", default=0.0, min=0.0, max=1.0, step=0.001, optional=True),
+                io.Float.Input("w", default=1.0, min=0.01, max=1.0, step=0.001, optional=True),
+                io.Float.Input("h", default=1.0, min=0.01, max=1.0, step=0.001, optional=True),
+                io.Float.Input("pad_left", default=0.0, min=0.0, max=1.0, step=0.01, optional=True),
+                io.Float.Input("pad_right", default=0.0, min=0.0, max=1.0, step=0.01, optional=True),
+                io.Float.Input("pad_top", default=0.0, min=0.0, max=1.0, step=0.01, optional=True),
+                io.Float.Input("pad_bottom", default=0.0, min=0.0, max=1.0, step=0.01, optional=True),
+                io.Int.Input("target_width", default=0, min=0, max=4096, optional=True),
+                io.Int.Input("target_height", default=0, min=0, max=4096, optional=True),
+            ],
+            outputs=[
+                io.Image.Output(display_name="canvas"),
+                io.Mask.Output(display_name="mask"),
+                io.String.Output(display_name="meta"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, source_video, mode="region", x=0.0, y=0.0, w=1.0, h=1.0,
+                pad_left=0.0, pad_right=0.0, pad_top=0.0, pad_bottom=0.0,
+                target_width=0, target_height=0) -> io.NodeOutput:
+        src_np = source_video.detach().cpu().float().numpy()
+        region = {"x": float(x), "y": float(y), "w": float(w), "h": float(h)} if mode in ("region", "crop_repaint") else None
+        outpaint = (
+            {"left": float(pad_left), "right": float(pad_right), "top": float(pad_top), "bottom": float(pad_bottom)}
+            if mode == "outpaint" else None
+        )
+        canvas_np, mask_np, meta = video_edit.prepare_edit_canvas(
+            src_np, mode=mode, region=region, outpaint=outpaint,
+            target_width=int(target_width or 0), target_height=int(target_height or 0),
+        )
+        return io.NodeOutput(
+            torch.from_numpy(canvas_np).to(device=source_video.device, dtype=source_video.dtype),
+            torch.from_numpy(mask_np).to(device=source_video.device, dtype=torch.float32),
+            json.dumps(meta, separators=(",", ":")),
+        )
+
+
+class H3PasteEditRegion(io.ComfyNode):
+    """Paste a close-up crop repaint back onto the full source frame, keeping pixels outside the region untouched."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3PasteEditRegion",
+            display_name="H3 Paste Edit Region",
+            category="MinimaxH3",
+            description="Paste a cropped repaint back into the full source frame with strict pixel preservation outside the mask.",
+            inputs=[
+                io.Image.Input("generated"),
+                io.Image.Input("source"),
+                io.Float.Input("x", default=0.0, min=0.0, max=1.0, step=0.001),
+                io.Float.Input("y", default=0.0, min=0.0, max=1.0, step=0.001),
+                io.Float.Input("w", default=1.0, min=0.01, max=1.0, step=0.001),
+                io.Float.Input("h", default=1.0, min=0.01, max=1.0, step=0.001),
+                io.String.Input("meta", default="{}", optional=True),
+                io.Float.Input("feather_px", default=8.0, min=0.0, max=64.0, step=0.5, optional=True),
+            ],
+            outputs=[io.Image.Output(display_name="images")],
+        )
+
+    @classmethod
+    def execute(cls, generated, source, x, y, w, h, meta="{}", feather_px=8.0) -> io.NodeOutput:
+        parsed = {}
+        try:
+            parsed = json.loads(meta) if meta else {}
+        except ValueError:
+            parsed = {}
+        crop_box = parsed.get("crop_box") if isinstance(parsed, dict) else None
+        pasted = video_edit.paste_crop_region(
+            generated.detach().cpu().float().numpy(),
+            source.detach().cpu().float().numpy(),
+            {"x": float(x), "y": float(y), "w": float(w), "h": float(h)},
+            crop_box=crop_box,
+            feather_px=float(feather_px),
+        )
+        return io.NodeOutput(torch.from_numpy(pasted).to(device=generated.device, dtype=generated.dtype))
+
+
 class H3CompositeSourcePlate(io.ComfyNode):
     """Zero-halo, zero-flyaway source plate compositor using asymmetric M_src|M_gen union and local illumination matching."""
 
@@ -1350,15 +1445,18 @@ class H3CompositeSourcePlate(io.ComfyNode):
                 io.Int.Input("src_expand_px", default=18, min=0, max=96, optional=True),
                 io.Int.Input("gen_expand_px", default=4, min=0, max=64, optional=True),
                 io.Float.Input("feather_sigma", default=4.0, min=0.0, max=32.0, step=0.5, optional=True),
+                io.Boolean.Input("strict_outside", default=False, optional=True,
+                                 tooltip="Keep pixels outside source_mask strictly untouched with inward feathering only."),
             ],
             outputs=[io.Image.Output(display_name="images")],
         )
 
     @classmethod
     def execute(cls, generated, source, source_mask, sam_model=None, sam_clip=None,
-                subject="person", src_expand_px=18, gen_expand_px=4, feather_sigma=4.0) -> io.NodeOutput:
+                subject="person", src_expand_px=18, gen_expand_px=4, feather_sigma=4.0,
+                strict_outside=False) -> io.NodeOutput:
         gen_mask_np = None
-        if sam_model is not None and sam_clip is not None:
+        if not strict_outside and sam_model is not None and sam_clip is not None:
             gen_mask = _sam3_track_person(sam_model, sam_clip, generated, subject=subject)
             gen_mask_np = gen_mask.detach().cpu().numpy()
 
@@ -1370,6 +1468,7 @@ class H3CompositeSourcePlate(io.ComfyNode):
             src_expand_px=src_expand_px,
             gen_expand_px=gen_expand_px,
             feather_sigma=feather_sigma,
+            strict_outside=bool(strict_outside),
         )
         return io.NodeOutput(torch.from_numpy(comp).to(device=generated.device, dtype=generated.dtype))
 
@@ -1577,6 +1676,7 @@ NODE_CLASS_MAPPINGS = {"H3SpriteGuide": H3SpriteGuide, "H3DefringeMatte": H3Defr
                        "H3HyperFlowSigmas": H3HyperFlowSigmas, "H3SmallTextEncoder": H3SmallTextEncoder,
                        "H3GatedSDPose": H3GatedSDPose, "H3IsolateCharacter": H3IsolateCharacter,
                        "H3TrackSubjectMask": H3TrackSubjectMask, "H3SliceBatch": H3SliceBatch,
+                       "H3EditMask": H3EditMask, "H3PasteEditRegion": H3PasteEditRegion,
                        "H3ApplyEditMask": H3ApplyEditMask, "H3JoinWindow": H3JoinWindow,
                        "H3SwapGuard": H3SwapGuard,
                        "H3CompositeSourcePlate": H3CompositeSourcePlate, "H3FlashControlNetApply": H3FlashControlNetApply}
@@ -1588,6 +1688,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {"H3SpriteGuide": "H3 Sprite Motion Guide", "H3Defr
                               "H3SmallTextEncoder": "H3 Small Text Encoder",
                               "H3GatedSDPose": "H3 Gated SDPose Extractor", "H3IsolateCharacter": "H3 Isolate Character",
                               "H3TrackSubjectMask": "H3 Track Subject Mask", "H3SliceBatch": "H3 Slice Batch",
+                              "H3EditMask": "H3 Edit Mask", "H3PasteEditRegion": "H3 Paste Edit Region",
                               "H3ApplyEditMask": "H3 Apply Edit Mask", "H3JoinWindow": "H3 Join Window",
                               "H3SwapGuard": "H3 Swap Guard",
                               "H3CompositeSourcePlate": "H3 Composite Source Plate", "H3FlashControlNetApply": "H3 Flash ControlNet Apply"}

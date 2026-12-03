@@ -197,6 +197,19 @@ voice. Choose who is in each clip, and write @Name in **What happens** to place
 them, or drag their card into the text. Write @Name in **Who speaks** to use
 their voice. A voice can be uploaded, or taken from a clip on the timeline.
 
+**Reference Lab.** In **Cast → Add → Reference Lab**, describe a subject or
+choose a reference picture. Queue a character sheet, environment sheet or
+overhead camera layout. When the render finishes, reopen the lab and use its
+gallery to create a cast member, add the picture to the selected member, or
+reuse the image as a reference. The lab uses the P-H3-Image models from
+**Props & plates**.
+
+**Voice Lab.** In **Cast → Add → Voice Lab**, design a voice from speaking
+traits or clone an uploaded reference using its transcript. Listen to the
+generated line, then save it as a new voice in Cast or use it for the selected
+member. Install the [ComfyUI OmniVoice pack and model files](https://github.com/ScryptHunter/ComfyUi_OmniVoice#model-layout)
+to enable generation.
+
 **RefMods.** A RefMod is a reference saved as one file by the
 ComfyUI-MiniMaxH3Mod pack. With that pack installed and the file in ComfyUI's
 `models/refmods` folder, there are two ways to use one you already have. **Add**,
@@ -247,6 +260,11 @@ optionally supply a replacement first frame. The result appears under **Takes**
 as a full-length alternate with the original sound and the picture outside the
 edit range intact.
 
+Choose **Mask region** to draw a rectangle in the viewer or enter pixel
+coordinates. **Close-up crop repaint** gives H3 a tighter view of a small
+detail. **Outpaint canvas** adds space around the image with ratio presets or
+custom margins. The edit is saved as an alternate take for comparison.
+
 **Motion transfer.** Choose **Motion transfer** in **Generate**, the clip's
 context menu, or **Takes** on imported footage or a generated clip, and select
 2–30 seconds of one performer. Pick a cast member or upload a character image,
@@ -268,6 +286,12 @@ Command-click a second take, or drag it into the viewer. Play or step
 through both versions together and drag the divider to reveal either
 side. Audio plays from take A. **Done** closes the comparison.
 
+**Edit audio.** In **Takes**, choose **Edit audio** to replace or mute sound
+over the full clip or the marked In/Out range. **Redo sound** generates
+replacement dialogue or sound effects from a prompt over a 2–15 second
+range. The editor saves a new take with the same picture and keeps the
+selected take in the cut.
+
 **Music and narration.** **Add sound** on the timeline lays a sound file under
 the cut at the playhead, on a lane of its own. Drag it to move it, up or down to
 change its lane, and drag its ends to trim it; its volume is in the panel on
@@ -277,6 +301,12 @@ or type its level in the panel. For example, add four points at 100%, 25%, 25%
 and 100% to lower the music under a line of dialogue and bring it back up.
 Points follow their source audio when you trim or move the sound. The export
 mixes it under the clips' own sound.
+
+**Cut to lyrics.** Select a soundtrack on the timeline and choose **Cut to
+lyrics** in its Sound inspector. Load an LRC file or paste timestamped lines.
+The editor splits rendered picture clips at those times, taking the sound's
+trim and timeline position into account. Cues in gaps, fades, transitions or
+other positions without an exact split are skipped.
 
 **Notes on frames.** Stop on a frame and press **N**, or **Note** under the
 viewer. Pin a spot, drag a box or draw on the picture, and write what should
@@ -319,6 +349,22 @@ The dialog selects **Marked range** and shows its duration. You can also choose
 **Whole timeline**. The exported range includes the displayed Out frame, picture
 transitions, rendered VFX and the mixed soundtrack.
 
+**Captions.** Open **Captions** to enter text, import or export SRT, or
+transcribe the mixed audio for the whole cut or marked range. Edit cue timing
+on the timeline and choose from 11 styles or upload a TTF or OTF font. Export can
+burn the captions into the picture. Automatic transcription needs
+`faster-whisper` or `openai-whisper` in the ComfyUI Python environment and can
+download the selected model when first used.
+
+**Color grade.** Open **Grade** to adjust the cut's color and tone, apply a
+`.cube` LUT, and add film grain. Render a frame or clip preview to compare the
+grade. The timeline previews and MP4 export use the same grading filters.
+
+**Director.** Open the **Director** inspector tab to analyze the current shot,
+rewrite a prompt, describe a cast member or plan clips on the timeline. Save
+instruction presets in your browser and share them as JSON. Provider settings
+and credentials stay in the browser's writer configuration.
+
 **Reusable looks.** The **Style library** in the Project tab includes eight
 built-in looks. **Save look** keeps your own style for every project on this
 ComfyUI, in `user/h3take/looks.json`, outside project folders. Applying a look
@@ -335,6 +381,11 @@ all clips whose selected take is not a final. It also cancels all renders, or
 only finals, in the current project. **Finish draft** can redraw a small draft
 at Large, Medium or a custom final size as well as Full; it needs the latent
 upscaler. Sharp uses a separate video-upscaling path and needs a new final.
+
+**Seed Hunt.** In **Takes** or a generated clip's context menu, choose **Seed
+Hunt** and queue two to eight drafts of the same shot with different seeds.
+The cut keeps its selected take, or uses the first successful draft for a new
+shot. Compare the drafts in **Takes**, choose one, then select **Finish draft**.
 
 **Models and LoRAs.** **Models and their settings** in the Project tab lists
 every model the project can render with, and adds your own checkpoints. The

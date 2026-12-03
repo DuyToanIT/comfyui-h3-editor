@@ -17,12 +17,13 @@ def cancellation(comfy, queue):
 
 class CancelRendersTest(unittest.IsolatedAsyncioTestCase):
     async def test_finals_leave_drafts_and_other_projects_alone(self):
-        data = {"pending": [{"id": "f1", "quality": "final"}, {"id": "f2", "quality": "final"}, {"id": "d1", "quality": "draft"}]}
+        data = {"pending": [{"id": "f1", "quality": "final"}, {"id": "f2", "quality": "final"}, {"id": "d1", "quality": "draft"},
+                            {"id": "a1", "quality": "final", "audio_edit": {"mode": "regenerate"}}]}
         comfy = mock.AsyncMock(return_value=(200, {}))
         stop = cancellation(comfy, lambda: ({"other-project"}, {"d1"}))
         self.assertEqual(await stop(data, "final"), ["f1", "f2"])
         comfy.assert_awaited_once_with("POST", "/queue", {"delete": ["f1", "f2"]})
-        self.assertEqual([row["id"] for row in data["pending"]], ["d1"])
+        self.assertEqual([row["id"] for row in data["pending"]], ["d1", "a1"])
 
     async def test_queue_is_deleted_before_rechecking_the_running_prompt(self):
         data = {"pending": [{"id": "f1", "quality": "final"}, {"id": "f2", "quality": "final"}]}

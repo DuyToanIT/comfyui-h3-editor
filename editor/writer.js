@@ -7,7 +7,61 @@
 // again with the text alone. The settings, key included, stay in this browser's storage, never in a project.
 
 const STORE = "h3take.writer";
+const PRESETS_STORE = "h3take.writer.presets";
 const LIBRARY = "./vendor/universal-llm-client.js";
+
+export const PRESET_FORMAT = "h3take.director-presets.v1";
+export const PRESET_SCOPES = ["shared", "planner", "enhancer", "analyzer"];
+const CUSTOM_PRESET_LIMIT = 32;
+const PRESET_TOP_KEYS = new Set(["id", "name", "summary", "instructions", "builtin"]);
+const PRESET_SCOPE_SET = new Set(PRESET_SCOPES);
+
+// Starter instruction presets. Presets carry directing instructions only — never provider addresses, models or keys.
+export const BUILTIN_PRESETS = Object.freeze([
+  Object.freeze({
+    id: "default",
+    name: "Balanced H3 (Default)",
+    summary: "Standard MiniMax H3 writing rules with no extra style bias.",
+    builtin: true,
+    instructions: Object.freeze({ shared: "", planner: "", enhancer: "", analyzer: "" }),
+  }),
+  Object.freeze({
+    id: "cinematic",
+    name: "Cinematic Coverage",
+    summary: "Motivated camera movement, varied shot sizes, and grounded diegetic sound.",
+    builtin: true,
+    instructions: Object.freeze({
+      shared: "Favor natural film grammar: concrete lighting motivation, physical blocking, and grounded environmental sound over generic adjectives.",
+      planner: "Vary shot sizes deliberately across the sequence (wide establishing, medium interaction, tight insert/reaction) so consecutive cuts feel intentional.",
+      enhancer: "Clarify spatial geography, light direction, and one clean camera move per shot; trim filler words so every sentence describes visible action.",
+      analyzer: "Evaluate framing, eye-line and lighting continuity, camera motivation, and whether the shot reads clearly in a single continuous take.",
+    }),
+  }),
+  Object.freeze({
+    id: "tight-social",
+    name: "Tight Hook & Pacing",
+    summary: "Immediate visual hook, brisk 2.5–4.5 s beats, and concise spoken lines.",
+    builtin: true,
+    instructions: Object.freeze({
+      shared: "Keep visuals immediate, uncluttered, and legible at a glance with clear foreground-background separation.",
+      planner: "Open with a strong visual hook on shot 1, keep beats brisk (prefer 2.5 to 4.5 seconds unless dialogue needs more), and escalate energy cleanly toward the close.",
+      enhancer: "Remove slow wind-ups so action starts on frame one, tighten spoken lines to punchy phrasing, and keep camera motion purposeful.",
+      analyzer: "Check whether the first second hooks visually, whether dead air or static beats drag the pacing, and whether spoken lines fit the clip duration.",
+    }),
+  }),
+  Object.freeze({
+    id: "continuity-fix",
+    name: "Continuity & Polish",
+    summary: "Strict matching of wardrobe, props, lighting, and timeline check fixes across cuts.",
+    builtin: true,
+    instructions: Object.freeze({
+      shared: "Preserve consistent wardrobe, props, lighting temperature, and setting geometry across adjacent shots unless an explicit scene change is requested.",
+      planner: "Anchor recurring locations and props with identical concrete descriptors in every shot so independently rendered clips cut together cleanly.",
+      enhancer: "Match the neighboring shots' light, wardrobe, and motion direction, and directly resolve any continuity or check issues mentioned.",
+      analyzer: "Prioritize continuity breaks, background/place drift, lighting or wardrobe mismatches with neighbors, frozen/static motion risks, and audio-visual sync issues.",
+    }),
+  }),
+]);
 
 // The text model Comfy recommends for writing prompts for MiniMax H3, and where it comes from.
 export const COMFY_MODEL = "qwen3.5_9b_w4a8_gptq.safetensors";
@@ -31,18 +85,34 @@ export const FIELDS = ["action", "camera", "speaker", "dialogue", "sound", "musi
 export const LABELS = { name: "Name", action: "What happens", camera: "Camera", speaker: "Who speaks", dialogue: "What they say", sound: "Sound", music: "Music", seconds: "Seconds" };
 export const LIMITS = { shots: [1, 12], seconds: [2, 8] };
 
-export function settings() {
-  let saved = {};
+function getStorage(storage) {
+  if (storage !== undefined) return storage;
   try {
-    saved = JSON.parse(localStorage.getItem(STORE) || "{}") || {};
-  } catch (_) {}
+    if (typeof window !== "undefined" && window.localStorage) return window.localStorage;
+    const desc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+    return desc && "value" in desc ? desc.value : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+export function settings(storage) {
+  let saved = {};
+  const store = getStorage(storage);
+  if (store) {
+    try {
+      saved = JSON.parse(store.getItem(STORE) || "{}") || {};
+    } catch (_) {}
+  }
   const type = PROVIDERS.some((p) => p.id === saved.type) ? saved.type : "comfyui";
   return { type, url: String(saved.url || ""), model: String(saved.model || ""), key: String(saved.key || ""), freeVram: saved.freeVram === true };
 }
 
-export function saveSettings(next) {
+export function saveSettings(next, storage) {
+  const store = getStorage(storage);
+  if (!store) return false;
   try {
-    localStorage.setItem(STORE, JSON.stringify({ type: next.type, url: next.url.trim(), model: next.model.trim(), key: next.key.trim(),
+    store.setItem(STORE, JSON.stringify({ type: next.type, url: next.url.trim(), model: next.model.trim(), key: next.key.trim(),
       freeVram: Boolean(next.freeVram) }));
     return true;
   } catch (_) {
@@ -306,6 +376,255 @@ Rules:
 
 const clean = (value, most = 4000) => String(value ?? "").replace(/\s+\n/g, "\n").trim().slice(0, most);
 
+const isBuiltinId = (id) => BUILTIN_PRESETS.some((p) => p.id === id);
+
+function slugId(raw, fallback = "preset") {
+  const cleaned = String(raw ?? "").toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 64);
+  return cleaned || fallback;
+}
+
+function clonePreset(preset) {
+  const instructions = {};
+  for (const scope of PRESET_SCOPES) instructions[scope] = clean(preset?.instructions?.[scope], 2000);
+  return {
+    id: String(preset.id),
+    name: clean(preset.name, 80),
+    summary: clean(preset.summary, 240),
+    ...(preset.builtin ? { builtin: true } : {}),
+    instructions,
+  };
+}
+
+// Strictly whitelists instruction-only preset fields. Never accepts provider addresses, models or credentials.
+export function sanitizePreset(raw, { fallbackId = "" } = {}) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const srcInstr = raw.instructions && typeof raw.instructions === "object" && !Array.isArray(raw.instructions) ? raw.instructions : {};
+  const instructions = {};
+  for (const scope of PRESET_SCOPES) instructions[scope] = clean(srcInstr[scope], 2000);
+  const name = clean(raw.name, 80);
+  const summary = clean(raw.summary, 240);
+  const hasInstruction = PRESET_SCOPES.some((scope) => Boolean(instructions[scope]));
+  if (!name && !hasInstruction) return null;
+  const id = slugId(raw.id || name, fallbackId || "preset-" + Date.now().toString(36));
+  return { id, name: name || id, summary, instructions };
+}
+
+function collectStrippedKeys(raw, prefix = "") {
+  const dropped = [];
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return dropped;
+  for (const key of Object.keys(raw)) {
+    if (!prefix) {
+      if (!PRESET_TOP_KEYS.has(key)) dropped.push(key);
+      else if (key === "instructions" && raw.instructions && typeof raw.instructions === "object" && !Array.isArray(raw.instructions)) {
+        for (const sub of Object.keys(raw.instructions)) {
+          if (!PRESET_SCOPE_SET.has(sub)) dropped.push("instructions." + sub);
+        }
+      }
+    }
+  }
+  return dropped;
+}
+
+function writePresetStore(next, storage) {
+  const store = getStorage(storage);
+  if (!store) return false;
+  try {
+    store.setItem(PRESETS_STORE, JSON.stringify({
+      version: 1,
+      activeId: next.activeId,
+      custom: next.custom.map((preset) => ({
+        id: preset.id,
+        name: preset.name,
+        summary: preset.summary,
+        instructions: Object.fromEntries(PRESET_SCOPES.map((s) => [s, clean(preset.instructions?.[s], 2000)])),
+      })),
+    }));
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+export function presetState(storage) {
+  const store = getStorage(storage);
+  let saved = {};
+  if (store) {
+    try {
+      saved = JSON.parse(store.getItem(PRESETS_STORE) || "{}") || {};
+    } catch (_) {}
+  }
+  const seenIds = new Set(BUILTIN_PRESETS.map((p) => p.id));
+  const custom = [];
+  for (const row of Array.isArray(saved.custom) ? saved.custom : []) {
+    const cleanRow = sanitizePreset(row);
+    if (!cleanRow || seenIds.has(cleanRow.id)) continue;
+    seenIds.add(cleanRow.id);
+    custom.push(cleanRow);
+    if (custom.length >= CUSTOM_PRESET_LIMIT) break;
+  }
+  const all = [...BUILTIN_PRESETS.map(clonePreset), ...custom];
+  const activeId = all.some((p) => p.id === saved.activeId) ? saved.activeId : BUILTIN_PRESETS[0].id;
+  return { activeId, custom };
+}
+
+export function listPresets(storage) {
+  const { custom } = presetState(storage);
+  return [...BUILTIN_PRESETS.map(clonePreset), ...custom.map(clonePreset)];
+}
+
+export function activePreset(storage) {
+  const state = presetState(storage);
+  const all = [...BUILTIN_PRESETS.map(clonePreset), ...state.custom.map(clonePreset)];
+  return all.find((p) => p.id === state.activeId) || clonePreset(BUILTIN_PRESETS[0]);
+}
+
+export function setActivePreset(id, storage) {
+  const state = presetState(storage);
+  const valid = BUILTIN_PRESETS.some((p) => p.id === id) || state.custom.some((p) => p.id === id);
+  const activeId = valid ? id : BUILTIN_PRESETS[0].id;
+  writePresetStore({ ...state, activeId }, storage);
+  return activeId;
+}
+
+function uniqueCustomId(base, existingIds) {
+  let candidate = slugId(base, "preset");
+  if (isBuiltinId(candidate) || existingIds.has(candidate)) {
+    const stem = isBuiltinId(candidate) ? candidate + "-custom" : candidate;
+    candidate = stem;
+    let n = 2;
+    while (isBuiltinId(candidate) || existingIds.has(candidate)) {
+      candidate = stem.slice(0, 58) + "-" + n;
+      n += 1;
+    }
+  }
+  return candidate;
+}
+
+export function saveCustomPreset(draft, { activate = true, storage } = {}) {
+  const sanitized = sanitizePreset(draft);
+  if (!sanitized || !sanitized.name) throw new Error("Give the preset a name first.");
+  const state = presetState(storage);
+  const existingIndex = state.custom.findIndex((p) => p.id === sanitized.id);
+  let saved;
+  if (existingIndex >= 0 && !isBuiltinId(sanitized.id)) {
+    saved = sanitized;
+    state.custom[existingIndex] = saved;
+  } else {
+    if (state.custom.length >= CUSTOM_PRESET_LIMIT) {
+      throw new Error("Up to " + CUSTOM_PRESET_LIMIT + " custom presets can be saved in this browser. Delete one first.");
+    }
+    const used = new Set(state.custom.map((p) => p.id));
+    const id = isBuiltinId(sanitized.id) || used.has(sanitized.id) ? uniqueCustomId(sanitized.id || sanitized.name, used) : sanitized.id;
+    saved = { ...sanitized, id };
+    state.custom.push(saved);
+  }
+  const activeId = activate ? saved.id : state.activeId;
+  writePresetStore({ activeId, custom: state.custom }, storage);
+  return clonePreset(saved);
+}
+
+export function deleteCustomPreset(id, storage) {
+  if (isBuiltinId(id)) throw new Error("Built-in presets cannot be deleted.");
+  const state = presetState(storage);
+  const nextCustom = state.custom.filter((p) => p.id !== id);
+  if (nextCustom.length === state.custom.length) return false;
+  const activeId = state.activeId === id ? BUILTIN_PRESETS[0].id : state.activeId;
+  writePresetStore({ activeId, custom: nextCustom }, storage);
+  return true;
+}
+
+// Shareable export payload: instructions only, strictly omitting provider configs and all credentials.
+export function exportPresets(ids = null, storage) {
+  const all = listPresets(storage);
+  const chosen = Array.isArray(ids) && ids.length
+    ? all.filter((p) => ids.includes(p.id))
+    : all.filter((p) => !p.builtin);
+  const list = chosen.length ? chosen : [activePreset(storage)];
+  return {
+    format: PRESET_FORMAT,
+    version: 1,
+    presets: list.map((preset) => ({
+      id: preset.id,
+      name: preset.name,
+      summary: preset.summary,
+      instructions: Object.fromEntries(PRESET_SCOPES.map((s) => [s, clean(preset.instructions?.[s], 2000)])),
+    })),
+  };
+}
+
+// Import shareable instruction presets without modifying provider settings or credentials.
+export function importPresets(input, { activate = true, storage } = {}) {
+  let parsed;
+  if (typeof input === "string") {
+    try {
+      parsed = JSON.parse(input);
+    } catch (_) {
+      throw new Error("That preset file is not valid JSON.");
+    }
+  } else {
+    parsed = input;
+  }
+  if (!parsed || typeof parsed !== "object") throw new Error("Expected a preset JSON object or bundle.");
+  const strippedKeys = [];
+  let rows;
+  if (Array.isArray(parsed)) {
+    rows = parsed;
+  } else if (Array.isArray(parsed.presets)) {
+    for (const key of Object.keys(parsed)) {
+      if (!["format", "version", "presets"].includes(key)) strippedKeys.push(key);
+    }
+    rows = parsed.presets;
+  } else {
+    rows = [parsed];
+  }
+  const state = presetState(storage);
+  const imported = [];
+  for (const raw of rows) {
+    strippedKeys.push(...collectStrippedKeys(raw));
+    const sanitized = sanitizePreset(raw);
+    if (!sanitized) continue;
+    const existingIndex = !isBuiltinId(sanitized.id) ? state.custom.findIndex((p) => p.id === sanitized.id) : -1;
+    let stored;
+    if (existingIndex >= 0) {
+      stored = sanitized;
+      state.custom[existingIndex] = stored;
+    } else {
+      if (state.custom.length >= CUSTOM_PRESET_LIMIT) break;
+      const used = new Set(state.custom.map((p) => p.id));
+      const id = isBuiltinId(sanitized.id) || used.has(sanitized.id) ? uniqueCustomId(sanitized.id || sanitized.name, used) : sanitized.id;
+      stored = { ...sanitized, id };
+      state.custom.push(stored);
+    }
+    imported.push(clonePreset(stored));
+  }
+  if (!imported.length) throw new Error("No valid instruction presets were found in that file.");
+  const activeId = activate ? imported[0].id : state.activeId;
+  writePresetStore({ activeId, custom: state.custom }, storage);
+  return { imported, activeId, strippedKeys: [...new Set(strippedKeys)] };
+}
+
+export function instructionBlock(preset, role = "shared") {
+  if (!preset || typeof preset !== "object") return "";
+  const instr = preset.instructions || {};
+  const parts = [];
+  const shared = clean(instr.shared, 2000);
+  const scoped = role && role !== "shared" ? clean(instr[role], 2000) : "";
+  if (shared) parts.push(shared);
+  if (scoped) parts.push(scoped);
+  return parts.join("\n\n");
+}
+
+export function buildSystemPrompt(baseRules, role, preset) {
+  const chosen = preset === undefined ? activePreset() : preset;
+  const block = instructionBlock(chosen, role);
+  if (!block) return baseRules;
+  const label = clean(chosen?.name, 80);
+  return baseRules
+    + "\n\nDirector preset instructions" + (label ? " (" + label + ")" : "")
+    + " — follow these while keeping the required output format and MiniMax H3 rules above:\n"
+    + block;
+}
+
 function about(project) {
   const lines = [
     "Format: " + (project.format || "16:9"),
@@ -344,7 +663,7 @@ function fieldsFrom(value, seconds) {
 }
 
 // One clip written again. before and after are the clips on either side of it in the cut, when there are any.
-export async function rewrite({ project, clip, before = null, after = null, directions = "", pictures = [] }, given = settings()) {
+export async function rewrite({ project, clip, before = null, after = null, directions = "", pictures = [], preset }, given = settings()) {
   const parts = [about(project) + picturesNote(pictures), ""];
   if (before && clean(before.action)) parts.push("The shot before this one: " + clean(before.action, 1200), "");
   if (after && clean(after.action)) parts.push("The shot after this one: " + clean(after.action, 1200), "");
@@ -356,24 +675,113 @@ export async function rewrite({ project, clip, before = null, after = null, dire
     "",
     'Answer with one JSON object with exactly these keys: "action", "camera", "speaker", "dialogue", "sound", "music". Use "" for a field that stays empty.',
   );
-  return fieldsFrom(parseJson(await ask(given, RULES, parts.join("\n"), pictures)), 0);
+  return fieldsFrom(parseJson(await ask(given, buildSystemPrompt(RULES, "enhancer", preset), parts.join("\n"), pictures)), 0);
 }
 
 // The shots of a video, from a description of it.
-export async function writeShots({ project, brief, count, seconds, pictures = [] }, given = settings()) {
+export async function writeShots({ project, brief, count, seconds, pictures = [], existingShots = [], placement = "end", preset }, given = settings()) {
   const shots = Math.max(LIMITS.shots[0], Math.min(LIMITS.shots[1], Math.round(Number(count)) || 4));
   const each = Math.max(LIMITS.seconds[0], Math.min(LIMITS.seconds[1], Number(seconds) || 5));
-  const parts = [
-    about(project) + picturesNote(pictures), "",
+  const parts = [about(project) + picturesNote(pictures), ""];
+  const contextShots = (Array.isArray(existingShots) ? existingShots : [])
+    .filter((shot) => shot && (clean(shot.name) || clean(shot.action)))
+    .slice(0, 12);
+  if (contextShots.length) {
+    parts.push("Existing timeline shots (for continuity — do not rewrite them, write only the new shots):");
+    for (const [index, shot] of contextShots.entries()) {
+      const label = clean(shot.name, 60) || "Shot " + (index + 1);
+      const dur = Number(shot.seconds) ? " (" + Number(shot.seconds) + "s)" : "";
+      const cam = clean(shot.camera, 100) ? " [" + clean(shot.camera, 100) + "]" : "";
+      const body = clean(shot.action, 240) || clean(shot.dialogue, 160) || "(empty)";
+      parts.push((index + 1) + ". " + label + dur + cam + ": " + body);
+    }
+    parts.push(
+      placement === "after"
+        ? "The new shots will be inserted right after the selected shot on the timeline."
+        : "The new shots will be appended at the end of the timeline.",
+      "",
+    );
+  }
+  parts.push(
     "Write a video of " + shots + (shots === 1 ? " shot" : " shots") + ", each about " + each + " seconds, between " + LIMITS.seconds[0] + " and " + LIMITS.seconds[1] + ".",
     "Each shot is rendered by itself and knows nothing of the others. So each one describes its people and its place in full, in the same words every time, and never says \"the same\", \"again\" or \"as before\". Change the framing from one shot to the next.",
     "", "The video: " + clean(brief, 4000), "",
     'Answer with one JSON array of ' + shots + ' objects, each with exactly these keys: "name" (two or three words), "seconds" (a number), "action", "camera", "speaker", "dialogue", "sound", "music". Use "" for a field that stays empty.',
-  ];
-  let rows = parseJson(await ask(given, RULES, parts.join("\n"), pictures));
+  );
+  let rows = parseJson(await ask(given, buildSystemPrompt(RULES, "planner", preset), parts.join("\n"), pictures));
   if (rows && !Array.isArray(rows) && Array.isArray(rows.shots)) rows = rows.shots;
   if (!Array.isArray(rows) || !rows.length) throw new Error("The model did not answer with a list of shots. Try again, or another model.");
   return rows.slice(0, LIMITS.shots[1]).map((row, index) => ({ name: clean(row?.name, 60) || "Shot " + (index + 1), ...fieldsFrom(row, each) }));
+}
+
+const ANALYSIS_RULES = `You are a concise film director reviewing a frame and shot for MiniMax H3 video generation.
+
+Review the attached frame(s), shot fields, neighboring shots, and any timeline check findings.
+Give direct, concrete directing feedback focused on visual clarity, framing, continuity, lighting, pacing, and MiniMax H3 prompt craft.
+
+Rules:
+- Ground observations in what is actually in the shot fields, timeline checks, and attached pictures. Do not invent unseen defects.
+- Keep bullet items short (one concrete sentence each, at most 4 items per list).
+- Write "rewriteDirections" as a concise, actionable instruction string ready to paste into a shot rewrite.
+- Answer with JSON only, with no words before or after it.`;
+
+function cleanList(value, limit = 6) {
+  if (!Array.isArray(value)) return typeof value === "string" && clean(value, 400) ? [clean(value, 400)] : [];
+  return value.map((item) => clean(item, 400)).filter(Boolean).slice(0, limit);
+}
+
+function analysisFrom(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The model did not answer with a shot analysis. Try again, or another model.");
+  }
+  const summary = clean(value.summary, 1200);
+  if (!summary) throw new Error("The model left the analysis summary empty. Try again, or another model.");
+  return {
+    summary,
+    strengths: cleanList(value.strengths, 5),
+    issues: cleanList(value.issues, 6),
+    suggestions: cleanList(value.suggestions, 6),
+    rewriteDirections: clean(value.rewriteDirections || value.rewrite_directions || value.directions, 1500),
+  };
+}
+
+// Analyze the current frame and/or selected shot with neighboring context and timeline checks.
+export async function analyzeShot(
+  { project, clip = null, before = null, after = null, findings = [], focus = "", frameTime = "", pictures = [], preset },
+  given = settings(),
+) {
+  const hasClip = Boolean(clip && (clean(clip.name) || clean(clip.action) || clean(clip.dialogue)));
+  const hasFindings = Array.isArray(findings) && findings.length > 0;
+  if (!hasClip && !pictures.length && !hasFindings && !clean(focus)) {
+    throw new Error("Select a clip, pause on a rendered frame, or enter a question to analyze.");
+  }
+  const parts = [about(project || {}) + picturesNote(pictures), ""];
+  if (clean(frameTime, 40)) parts.push("Playhead timecode: " + clean(frameTime, 40), "");
+  if (clip) {
+    parts.push(
+      "Selected shot: " + (clean(clip.name, 80) || "Untitled") + " (" + (Number(clip.seconds) || 5) + " s)",
+      clean(clip.action) || clean(clip.dialogue) ? JSON.stringify(shotOf(clip), null, 1) : "The shot has no written prompt yet.",
+      "",
+    );
+  }
+  if (before && clean(before.action)) parts.push("Shot before: " + clean(before.action, 800), "");
+  if (after && clean(after.action)) parts.push("Shot after: " + clean(after.action, 800), "");
+  if (hasFindings) {
+    parts.push("Timeline checks findings:");
+    for (const row of findings.slice(0, 8)) {
+      const sev = row.sev === "bad" ? "[FIX]" : "[CHECK]";
+      parts.push("- " + sev + " " + clean(row.title, 160) + (clean(row.detail, 240) ? " — " + clean(row.detail, 240) : ""));
+    }
+    parts.push("");
+  }
+  parts.push(
+    clean(focus)
+      ? "Director focus: " + clean(focus, 1200)
+      : "Review framing, continuity, pacing, and H3 prompt specificity, and suggest concrete improvements.",
+    "",
+    'Answer with one JSON object with exactly these keys: "summary" (string), "strengths" (string[]), "issues" (string[]), "suggestions" (string[]), "rewriteDirections" (string).',
+  );
+  return analysisFrom(parseJson(await ask(given, buildSystemPrompt(ANALYSIS_RULES, "analyzer", preset), parts.join("\n"), pictures)));
 }
 
 const CAST_DESCRIPTION_RULES = `You write concise visual cast descriptions for MiniMax H3 video generation.
@@ -397,14 +805,14 @@ export function cleanCastDescription(text) {
 }
 
 // Write a cast member's visual description from their reference pictures.
-export async function describeCast({ person, project = null, pictures = [] }, given = settings()) {
+export async function describeCast({ person, project = null, pictures = [], preset }, given = settings()) {
   if (!pictures.length) throw new Error("Add at least one reference picture before describing.");
   const parts = [];
   if (project && clean(project.style)) parts.push("Project look (do not repeat camera/lighting style, focus on the subject): " + clean(project.style, 400));
   if (person && clean(person.name)) parts.push("Cast member label (do not include this name in the output): " + clean(person.name, 80));
   parts.push(picturesNote(pictures).trim());
   parts.push("Write the visual description of this cast member from these reference pictures.");
-  const raw = await ask(given, CAST_DESCRIPTION_RULES, parts.filter(Boolean).join("\n\n"), pictures, { requirePictures: true });
+  const raw = await ask(given, buildSystemPrompt(CAST_DESCRIPTION_RULES, "enhancer", preset), parts.filter(Boolean).join("\n\n"), pictures, { requirePictures: true });
   const text = cleanCastDescription(raw);
   if (!text) throw new Error("The model answered with an empty description. Try again, or another model.");
   return text;

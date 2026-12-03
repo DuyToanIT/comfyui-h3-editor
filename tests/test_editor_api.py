@@ -73,6 +73,80 @@ class _FakeRequest:
         return self._body
 
 
+class SeedHuntTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.api, _, _ = _load_editor_api(folder.name, folder.name)
+        self.project = store.new_project("Hunt")
+        self.project["clips"] = [{"id": "shot", "name": "Shot", "action": "A dog sleeps.", "seconds": 5,
+                                  "takes": [], "active": None, "seed": 12}]
+        self.clip = self.project["clips"][0]
+        self.available = set(store.PROFILES["hyperflow"]["unet"] + store.PROFILES["hyperflow"]["unet_text"])
+        self.commit = mock.Mock()
+        for name, replacement in {
+            "read_project": lambda _: self.project, "commit": self.commit,
+            "available_models": lambda: self.available, "installed_patches": dict,
+        }.items():
+            patch = mock.patch.object(self.api, name, replacement)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    async def request(self, count):
+        request = _FakeRequest({"clip": "shot", "count": count, "client_id": "client"})
+        request.match_info = {"name": "hunt"}
+        return await self.api.seed_hunt(request)
+
+    def complete(self, job):
+        store.finish_render(self.project, job["id"], {"filename": job["id"] + ".mp4"},
+                            {"poster": job["id"] + ".jpg", "frames": 124})
+
+    async def test_distinct_drafts_keep_an_existing_active_take_and_its_timeline(self):
+        self.clip["takes"] = [{"id": "current", "frames": 140, "seed": 43}]
+        self.clip["active"] = "current"
+        self.project["timeline"] = [{"id": "cut", "clip": "shot", "start": 0, "in": 12, "out": 139}]
+        queue = mock.AsyncMock(side_effect=["a", "b", "c"])
+        with mock.patch.object(self.api, "queue_prompt", queue):
+            response = await self.request(3)
+        self.assertEqual(response.status, 200)
+        jobs = json.loads(response.text)["jobs"]
+        seeds = {job["seed"] for job in jobs}
+        self.assertEqual(len(seeds), 3)
+        self.assertFalse(seeds & {12, 43})
+        self.assertEqual([job["quality"] for job in jobs], ["draft"] * 3)
+        self.assertEqual([job["id"] for job in self.project["pending"]], ["a", "b", "c"])
+        self.assertEqual(self.api.find_job(self.project, {"clip": "shot", "job": "c"})["id"], "c")
+        for job in jobs:
+            self.complete(job)
+        self.assertEqual([take["id"] for take in self.clip["takes"]], ["current", *(job["take"] for job in jobs)])
+        self.assertEqual(self.clip["active"], "current")
+        self.assertEqual(self.project["timeline"][0]["out"], 139)
+        self.assertEqual(self.clip["seed"], 12)
+
+    async def test_first_success_becomes_active_and_partial_submission_is_saved(self):
+        queue = mock.AsyncMock(side_effect=["a", self.api.Refused("Queue unavailable")])
+        with mock.patch.object(self.api, "queue_prompt", queue):
+            response = await self.request(4)
+        self.assertEqual(response.status, 200)
+        result = json.loads(response.text)
+        self.assertEqual(result["error"], "Queue unavailable")
+        self.assertEqual([job["id"] for job in self.project["pending"]], ["a"])
+        self.commit.assert_called_once()
+        self.complete(result["jobs"][0])
+        self.assertEqual(self.clip["active"], result["jobs"][0]["take"])
+
+    async def test_validation_and_busy_clips_do_not_submit_any_jobs(self):
+        queue = mock.AsyncMock()
+        with mock.patch.object(self.api, "queue_prompt", queue):
+            for count in (True, 1, 9, 2.5):
+                with self.subTest(count=count):
+                    self.assertEqual((await self.request(count)).status, 400)
+            self.project["pending"] = [{"clip": "shot", "id": "prior"}]
+            self.assertEqual((await self.request(2)).status, 400)
+        queue.assert_not_awaited()
+        self.commit.assert_not_called()
+
+
 class MotionApiRoutesTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

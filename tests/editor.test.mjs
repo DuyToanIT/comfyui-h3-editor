@@ -24,6 +24,25 @@ import assert from "node:assert/strict";
 import { curveLevel, soundEnvelope, setSoundLevel, resumeSoundMixer, disconnectSound } from "../editor/sound-envelope.js";
 import { formatJobMeta, mergeQueueState, relativeTime, summarizeQueue } from "../editor/queue.js";
 import * as writer from "../editor/writer.js";
+import {
+  CAPTION_PRESETS, activeCuesAt, clampCueTiming, clipCuesToRange,
+  ensureCaptions, overlayStylesFor, readCaptions,
+} from "../editor/captions.js";
+import {
+  buildPromptEditPayload,
+  clampRegion,
+  initialEditRange,
+  nudgeRegion,
+  outpaintLayout,
+  outpaintPresetForRatio,
+  pixelsToRegion,
+  regionToPixels,
+  sourceRegionToViewer,
+  validateEditRange,
+  validateOutpaint,
+  viewerPointToSource,
+  visibleSourceBox,
+} from "../editor/video-edit.js";
 
 const source = readFileSync(new URL("../editor/editor.js", import.meta.url), "utf8");
 
@@ -1163,4 +1182,729 @@ test("screenToTilePoint maps zoomed and panned canvas coordinates accurately int
   assert.equal(outside.x, 0);
   assert.equal(outside.y, 128);
   assert.ok(outside.u < 0 && outside.v > 1);
+});
+
+test("timeline captions helpers handle older projects, active frame lookup, range clipping, and style presets", () => {
+  const legacy = { name: "Old Cut", clips: [], timeline: [] };
+  const read = readCaptions(legacy);
+  assert.equal(read.enabled, true);
+  assert.equal(read.burn_in, true);
+  assert.deepEqual(read.cues, []);
+  assert.equal("captions" in legacy, false);
+
+  const ensured = ensureCaptions(legacy);
+  ensured.cues.push(
+    { id: "cap_1", start: 12, end: 48, text: "First line" },
+    { id: "cap_2", start: 60, end: 96, text: "Second line" },
+  );
+  assert.deepEqual(activeCuesAt(ensured, 11), []);
+  assert.deepEqual(activeCuesAt(ensured, 12).map((c) => c.id), ["cap_1"]);
+  assert.deepEqual(activeCuesAt(ensured, 47).map((c) => c.id), ["cap_1"]);
+  assert.deepEqual(activeCuesAt(ensured, 48), []);
+  assert.deepEqual(activeCuesAt({ ...ensured, enabled: false }, 24), []);
+
+  const clipped = clipCuesToRange(ensured.cues, 24, 72);
+  assert.deepEqual(clipped.map((c) => [c.id, c.start, c.end]), [["cap_1", 0, 24], ["cap_2", 36, 48]]);
+  assert.deepEqual(clampCueTiming(-5, 0), [0, 1]);
+  assert.deepEqual(clampCueTiming(40, 30), [40, 41]);
+
+  assert.equal(Object.keys(CAPTION_PRESETS).length, 11);
+  for (const presetId of Object.keys(CAPTION_PRESETS)) {
+    const styled = overlayStylesFor({ preset: presetId, position: "top", size: 1.2, margin: 0.1 }, 1280, 720, "CustomFace");
+    assert.equal(styled.container.justifyContent, "flex-start");
+    assert.ok(styled.card.fontFamily.includes("CustomFace"));
+    assert.ok(parseInt(styled.card.fontSize, 10) >= 12);
+  }
+  const broadcastStyled = overlayStylesFor({ preset: "broadcast" }, 1280, 720);
+  assert.ok(broadcastStyled.card.fontFamily.includes("monospace"));
+});
+
+test("audioEditRanges converts source-view and speed-adjusted timeline In/Out ranges accurately", () => {
+  const clip = { id: "c1", name: "Interview", takes: [{ id: "t1", frames: 120, file: "c1_t1.mp4" }], active: "t1" };
+  const take = clip.takes[0];
+  let viewer = null;
+  const state = {
+    item: "i1",
+    range: null,
+    sourceRange: null,
+    project: {
+      clips: [clip],
+      timeline: [{ id: "i1", clip: "c1", start: 20, in: 10, out: 110, speed: 2 }], // timeline 20..70 (50f)
+    },
+  };
+  const c = vm.createContext({
+    state,
+    FPS: 24,
+    Math,
+    viewing: () => viewer,
+    sorted: () => [...state.project.timeline],
+    speedOf: (item) => Number(item.speed) || 1,
+    itemEnd: (item) => item.start + Math.round((item.out - item.in) / (Number(item.speed) || 1)),
+    timecode: (f) => `00:${String(Math.floor(f / 24)).padStart(2, "0")}:${String(f % 24).padStart(2, "0")}`,
+  });
+  functions(c, ["boundedRange", "promptEditRange", "audioEditRanges", "audioEditRangeText", "takeAudioEditLabel"]);
+  const plain = (v) => JSON.parse(JSON.stringify(v));
+
+  // No marked range -> defaults to full clip
+  assert.deepEqual(plain(c.audioEditRanges(clip, take)), {
+    full: { a: 0, b: 120 },
+    marked: null,
+    markedOutside: false,
+    unplaced: false,
+    defaultScope: "full",
+  });
+
+  // Timeline marked In/Out overlapping 2x-speed placement: timeline [30, 50) -> source [10 + 20, 10 + 60) = [30, 70)
+  state.range = { a: 30, b: 50 };
+  assert.deepEqual(plain(c.audioEditRanges(clip, take)), {
+    full: { a: 0, b: 120 },
+    marked: { a: 30, b: 70 },
+    markedOutside: false,
+    unplaced: false,
+    defaultScope: "marked",
+  });
+
+  // Timeline marked In/Out outside the clip -> markedOutside, defaults to full
+  state.range = { a: 80, b: 100 };
+  assert.deepEqual(plain(c.audioEditRanges(clip, take)), {
+    full: { a: 0, b: 120 },
+    marked: null,
+    markedOutside: true,
+    unplaced: false,
+    defaultScope: "full",
+  });
+
+  // Source viewer marked range overrides timeline range directly in source frames
+  viewer = clip;
+  state.sourceRange = { a: 12, b: 48 };
+  assert.deepEqual(plain(c.audioEditRanges(clip, take)), {
+    full: { a: 0, b: 120 },
+    marked: { a: 12, b: 48 },
+    markedOutside: false,
+    unplaced: false,
+    defaultScope: "marked",
+  });
+
+  // Unplaced clip with timeline range -> unplaced, defaults to full
+  viewer = null;
+  state.sourceRange = null;
+  state.project.timeline = [];
+  state.range = { a: 0, b: 24 };
+  assert.deepEqual(plain(c.audioEditRanges(clip, take)), {
+    full: { a: 0, b: 120 },
+    marked: null,
+    markedOutside: false,
+    unplaced: true,
+    defaultScope: "full",
+  });
+
+  // Accessible range & take label formatting
+  assert.match(c.audioEditRangeText({ a: 24, b: 72 }, 120), /00:01:00 – 00:02:23 · 48 frames \(2\.00 s\) · audio outside range kept/);
+  assert.match(c.audioEditRangeText({ a: 0, b: 120 }, 120), /00:00:00 – 00:04:23 · 120 frames \(5\.00 s\) · entire take/);
+  assert.equal(c.takeAudioEditLabel({ audio_edit: { mode: "mute" } }), "audio muted");
+  assert.equal(c.takeAudioEditLabel({ audio_edit: { mode: "replace" } }), "audio edited");
+  assert.equal(c.takeAudioEditLabel({ audio_edit: { mode: "regenerate" } }), "redo sound");
+});
+
+test("submitAudioEdit enforces audio extensions and prevents stale project or source-take races", async () => {
+  const makeContext = () => {
+    const clip = {
+      id: "c1",
+      name: "Shot 1",
+      active: "t1",
+      takes: [{ id: "t1", file: "c1_t1.mp4", subfolder: "h3take_projects/projA/clips", frames: 72 }],
+    };
+    const state = { folder: "projA", project: { revision: 1, clips: [clip], timeline: [] } };
+    const calls = { uploads: [], posts: [], adopted: [], statuses: [] };
+    let busyJob = null;
+    let flushHook = async () => {};
+    let uploadHook = async (file, folder) => {
+      calls.uploads.push({ name: file.name, folder });
+      return { file: "u123.wav", subfolder: `h3take_projects/${folder}/assets` };
+    };
+    let postHook = async (path, payload) => {
+      calls.posts.push({ path, payload });
+      return {
+        revision: 2,
+        project: {
+          revision: 2,
+          clips: [{ ...clip, takes: [...clip.takes, { id: "t2", file: "c1_t2.mp4", frames: 72 }] }],
+          timeline: [],
+        },
+      };
+    };
+    const c = vm.createContext({
+      state,
+      FPS: 24,
+      clientId: "cid-1",
+      audioEditSession: 1,
+      clipOf: (id) => state.project.clips.find((entry) => entry.id === id) || null,
+      jobFor: (id) => (busyJob && busyJob.clip === id ? busyJob : null),
+      flush: async () => flushHook(),
+      uploadAudio: async (file, folder) => uploadHook(file, folder),
+      postJson: async (path, payload) => postHook(path, payload),
+      unsaved: () => false,
+      adopt: (project) => { calls.adopted.push(project); state.project = project; },
+      refreshProject: async () => {},
+    });
+    vm.runInContext(source.match(/^const AUDIO_EXT = .*$/m)[0], c);
+    functions(c, ["verifyAudioEditSource", "audioRegenRangeError", "submitAudioEdit"]);
+    const target = {
+      folder: "projA",
+      clip: "c1",
+      take: "t1",
+      takeFile: "c1_t1.mp4",
+      takeSubfolder: "h3take_projects/projA/clips",
+      takeFrames: 72,
+      full: { a: 0, b: 72 },
+      marked: { a: 24, b: 48 },
+    };
+    return {
+      c, state, clip, calls, target,
+      setBusy: (job) => { busyJob = job; },
+      setFlush: (fn) => { flushHook = fn; },
+      setUpload: (fn) => { uploadHook = fn; },
+      setPost: (fn) => { postHook = fn; },
+    };
+  };
+
+  // 1. Replace happy path uploads to target.folder, posts marked range, adopts project, keeps original active
+  {
+    const { c, state, calls, target } = makeContext();
+    const reply = await c.submitAudioEdit(target, {
+      scope: "marked",
+      mode: "replace",
+      file: { name: "voice.wav", type: "audio/wav" },
+      session: 1,
+      onStatus: (s) => calls.statuses.push(s),
+    });
+    assert.equal(reply.revision, 2);
+    assert.deepEqual(calls.uploads, [{ name: "voice.wav", folder: "projA" }]);
+    assert.equal(calls.posts[0].path, "/project/projA/audio-edit");
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.posts[0].payload)), {
+      clip: "c1", take: "t1", in: 24, out: 48, mode: "replace", client: "cid-1",
+      audio: { file: "u123.wav", subfolder: "h3take_projects/projA/assets" },
+      name: "voice.wav",
+    });
+    assert.equal(calls.adopted.length, 1);
+    assert.equal(state.project.clips[0].active, "t1");
+    assert.equal(calls.statuses.length, 2);
+  }
+
+  // 2. Mute skips upload and sends mode: "mute"
+  {
+    const { c, calls, target } = makeContext();
+    await c.submitAudioEdit(target, { scope: "full", mode: "mute", file: null, session: 1 });
+    assert.equal(calls.uploads.length, 0);
+    assert.equal(calls.posts[0].payload.mode, "mute");
+    assert.equal(calls.posts[0].payload.in, 0);
+    assert.equal(calls.posts[0].payload.out, 72);
+  }
+
+  // 3. Rejects unsupported extension before uploading
+  {
+    const { c, calls, target } = makeContext();
+    await assert.rejects(
+      () => c.submitAudioEdit(target, { scope: "full", mode: "replace", file: { name: "clip.aiff", type: "audio/aiff" }, session: 1 }),
+      /WAV, MP3, FLAC/,
+    );
+    assert.equal(calls.uploads.length, 0);
+    assert.equal(calls.posts.length, 0);
+  }
+
+  // 4. Stale race: source take removed during audio upload aborts before /audio-edit
+  {
+    const { c, clip, calls, target, setUpload } = makeContext();
+    setUpload(async () => {
+      clip.takes = [];
+      return { file: "u123.wav", subfolder: "h3take_projects/projA/assets" };
+    });
+    await assert.rejects(
+      () => c.submitAudioEdit(target, { scope: "marked", mode: "replace", file: { name: "voice.wav" }, session: 1 }),
+      /source take is unavailable/i,
+    );
+    assert.equal(calls.posts.length, 0);
+  }
+
+  // 5. Stale race: project switches while /audio-edit is in flight -> does NOT adopt into new project
+  {
+    const { c, state, calls, target, setPost } = makeContext();
+    setPost(async (path, payload) => {
+      calls.posts.push({ path, payload });
+      state.folder = "projB";
+      return { revision: 2, project: { revision: 2, clips: [], timeline: [] } };
+    });
+    const result = await c.submitAudioEdit(target, { scope: "full", mode: "mute", session: 1 });
+    assert.equal(result, null);
+    assert.equal(calls.adopted.length, 0);
+  }
+
+  // 6. Redo sound (regenerate) validates 2-15s range, prompt, and busy clip, then queues /audio-edit
+  {
+    const { c, calls, target, setBusy } = makeContext();
+    // 1.0s marked range (24 frames) is below 2s minimum
+    await assert.rejects(
+      () => c.submitAudioEdit(target, { scope: "marked", mode: "regenerate", prompt: "Ocean waves", session: 1 }),
+      /2 to 15 second range/i,
+    );
+    // Empty prompt rejected on valid 3.0s full clip
+    await assert.rejects(
+      () => c.submitAudioEdit(target, { scope: "full", mode: "regenerate", prompt: "   ", session: 1 }),
+      /sound or dialogue prompt|describe the sound/i,
+    );
+    // Busy clip rejected
+    setBusy({ id: "j1", clip: "c1" });
+    await assert.rejects(
+      () => c.submitAudioEdit(target, { scope: "full", mode: "regenerate", prompt: "Ocean waves", session: 1 }),
+      /already rendering/i,
+    );
+    setBusy(null);
+    // Valid 3.0s full clip queues regenerate without uploading
+    const reply = await c.submitAudioEdit(target, {
+      scope: "full", mode: "regenerate", prompt: "  Ocean waves and gulls.  ", session: 1,
+      onStatus: (s) => calls.statuses.push(s),
+    });
+    assert.equal(reply.revision, 2);
+    assert.equal(calls.uploads.length, 0);
+    assert.equal(calls.posts.length, 1);
+    assert.deepEqual(JSON.parse(JSON.stringify(calls.posts[0].payload)), {
+      clip: "c1", take: "t1", in: 0, out: 72, mode: "regenerate", prompt: "Ocean waves and gulls.", client: "cid-1",
+    });
+  }
+});
+test("director instruction presets persist separately from provider settings, omit credentials on export, and sanitize imports", () => {
+  const storeMap = new Map();
+  const storage = {
+    getItem: (k) => (storeMap.has(k) ? storeMap.get(k) : null),
+    setItem: (k, v) => storeMap.set(k, String(v)),
+    removeItem: (k) => storeMap.delete(k),
+  };
+
+  // Seed provider settings with credentials in browser-local writer store.
+  const providerConfig = {
+    type: "openai",
+    url: "https://api.example.com/v1",
+    model: "gpt-director-test",
+    key: "sk-secret-do-not-export",
+    freeVram: true,
+  };
+  assert.equal(writer.saveSettings(providerConfig, storage), true);
+  assert.equal(writer.activePreset(storage).id, "default");
+
+  // Save and activate a custom instruction preset; provider store must remain untouched.
+  const custom = writer.saveCustomPreset({
+    name: "Noir Rain",
+    summary: "Wet streets, tungsten key lights, sparse dialogue.",
+    instructions: {
+      shared: "Favor wet asphalt reflections and warm sodium practicals.",
+      planner: "Open wide on rain, then move to tight reactions.",
+      enhancer: "Keep action concrete and trim generic adjectives.",
+      analyzer: "Flag flat lighting or dry surfaces that break rain continuity.",
+    },
+    // Extra fields must be ignored.
+    apiKey: "should-never-persist",
+    url: "https://evil.example.com",
+  }, { activate: true, storage });
+
+  assert.equal(custom.id, "noir-rain");
+  assert.equal(writer.activePreset(storage).id, "noir-rain");
+  assert.deepEqual(writer.settings(storage), providerConfig);
+
+  // Export must contain instructions only and omit every provider/credential value.
+  const exported = writer.exportPresets([custom.id], storage);
+  assert.equal(exported.format, writer.PRESET_FORMAT);
+  assert.equal(exported.version, 1);
+  assert.equal(exported.presets.length, 1);
+  assert.deepEqual(Object.keys(exported.presets[0]).sort(), ["id", "instructions", "name", "summary"]);
+  assert.deepEqual(Object.keys(exported.presets[0].instructions).sort(), ["analyzer", "enhancer", "planner", "shared"]);
+  const serialized = JSON.stringify(exported);
+  assert.equal(serialized.includes("sk-secret-do-not-export"), false);
+  assert.equal(serialized.includes("api.example.com"), false);
+  assert.equal(serialized.includes("gpt-director-test"), false);
+  assert.equal(serialized.includes("should-never-persist"), false);
+
+  // Import a poisoned bundle that also collides with a built-in preset id.
+  const poisoned = JSON.stringify({
+    format: writer.PRESET_FORMAT,
+    version: 1,
+    apiKey: "sk-injected",
+    provider: { type: "anthropic", key: "sk-ant-injected", url: "https://bad.invalid" },
+    presets: [
+      {
+        id: "cinematic",
+        name: "Imported Cinematic Variant",
+        summary: "Imported copy",
+        key: "sk-nested-injected",
+        model: "injected-model",
+        instructions: {
+          shared: "Hold beats one second longer for atmosphere.",
+          planner: "Pair every dialogue shot with an environmental insert.",
+          enhancer: "Keep lens language crisp.",
+          analyzer: "Verify eye-line continuity.",
+          secret: "must-strip",
+        },
+      },
+    ],
+  });
+  const imported = writer.importPresets(poisoned, { activate: true, storage });
+  assert.equal(imported.imported.length, 1);
+  assert.equal(imported.imported[0].id, "cinematic-custom");
+  assert.equal(writer.activePreset(storage).id, "cinematic-custom");
+  assert.ok(imported.strippedKeys.includes("apiKey"));
+  assert.ok(imported.strippedKeys.includes("provider"));
+  assert.ok(imported.strippedKeys.includes("key"));
+  assert.ok(imported.strippedKeys.includes("model"));
+  assert.ok(imported.strippedKeys.includes("instructions.secret"));
+
+  // Built-in preset remains intact and undeletable; provider settings remain completely unchanged.
+  assert.equal(writer.listPresets(storage).find((p) => p.id === "cinematic")?.builtin, true);
+  assert.throws(() => writer.deleteCustomPreset("cinematic", storage), /Built-in presets cannot be deleted/);
+  assert.deepEqual(writer.settings(storage), providerConfig);
+
+  // Deleting the active custom preset resets cleanly back to default.
+  assert.equal(writer.deleteCustomPreset("cinematic-custom", storage), true);
+  assert.equal(writer.activePreset(storage).id, "default");
+});
+
+test("director presets affect writeShots planner, rewrite enhancer, and describeCast requests while default keeps baseline rules", async () => {
+  const defaultPreset = writer.BUILTIN_PRESETS[0];
+  assert.equal(writer.instructionBlock(defaultPreset, "planner"), "");
+  assert.equal(writer.buildSystemPrompt("BASE_RULES", "planner", defaultPreset), "BASE_RULES");
+
+  const customPreset = {
+    id: "custom-director",
+    name: "Studio Doc",
+    summary: "Observational doc craft",
+    instructions: {
+      shared: "SHARED_DIRECTIVE_TOKEN: observational handheld realism.",
+      planner: "PLANNER_DIRECTIVE_TOKEN: alternate wide workroom and tight hands.",
+      enhancer: "ENHANCER_DIRECTIVE_TOKEN: replace vague mood words with physical gestures.",
+      analyzer: "ANALYZER_DIRECTIVE_TOKEN: inspect eyelines and background clutter.",
+    },
+  };
+
+  const captured = [];
+  const originalFetch = globalThis.fetch;
+  let seq = 0;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/upload/image")) return { ok: true, json: async () => ({ name: "pic.jpg", subfolder: "h3take_writer" }) };
+    if (u.endsWith("/prompt")) {
+      seq += 1;
+      const body = JSON.parse(init.body);
+      captured.push({
+        system: body.prompt["2"].inputs.value,
+        user: body.prompt["3"].inputs.prompt,
+      });
+      return { ok: true, json: async () => ({ prompt_id: "p-" + seq }) };
+    }
+    if (u.endsWith("/history/p-1")) {
+      return {
+        ok: true,
+        json: async () => ({
+          "p-1": {
+            outputs: {
+              "4": {
+                text: [JSON.stringify([
+                  { name: "Hands on clay", seconds: 4, action: "A potter centers wet stoneware clay on a spinning wheel.", camera: "Tight overhead", speaker: "", dialogue: "", sound: "Wheel hum", music: "" },
+                  { name: "Kiln glow", seconds: 3.5, action: "Orange light reflects on @Mina's apron as she opens the kiln latch.", camera: "Medium side", speaker: "@Mina, calm", dialogue: "Ready.", sound: "Metal latch click", music: "" },
+                ])],
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.endsWith("/history/p-2")) {
+      return {
+        ok: true,
+        json: async () => ({
+          "p-2": {
+            outputs: {
+              "4": {
+                text: [JSON.stringify({
+                  action: "@Mina wipes clay from her thumb and leans closer to inspect the rim.",
+                  camera: "Close-up, handheld",
+                  speaker: "",
+                  dialogue: "",
+                  sound: "Soft wheel whir",
+                  music: "",
+                })],
+              },
+            },
+          },
+        }),
+      };
+    }
+    if (u.endsWith("/history/p-3")) {
+      return {
+        ok: true,
+        json: async () => ({
+          "p-3": {
+            outputs: {
+              "4": { text: ["a young woman in a clay-dusted canvas apron with tied-back dark hair"] },
+            },
+          },
+        }),
+      };
+    }
+    throw new Error("Unexpected URL: " + u);
+  };
+
+  const given = { type: "comfyui", url: "", model: "qwen3.5_9b_w4a8_gptq.safetensors", key: "", freeVram: false };
+  const project = { format: "16:9", language: "English", style: "natural daylight", cast: [{ name: "Mina", file: "mina.png", description: "potter" }] };
+  try {
+    const shots = await writer.writeShots({
+      project,
+      brief: "Two continuation beats in the pottery studio.",
+      count: 2,
+      seconds: 4,
+      existingShots: [{ name: "Opening door", seconds: 5, camera: "Wide", action: "@Mina unlocks the sunny pottery studio door." }],
+      placement: "after",
+      preset: customPreset,
+    }, given);
+    assert.equal(shots.length, 2);
+    assert.equal(shots[0].name, "Hands on clay");
+    assert.ok(captured[0].system.includes("SHARED_DIRECTIVE_TOKEN"));
+    assert.ok(captured[0].system.includes("PLANNER_DIRECTIVE_TOKEN"));
+    assert.equal(captured[0].system.includes("ENHANCER_DIRECTIVE_TOKEN"), false);
+    assert.equal(captured[0].system.includes("ANALYZER_DIRECTIVE_TOKEN"), false);
+    assert.ok(captured[0].user.includes("Existing timeline shots"));
+    assert.ok(captured[0].user.includes("Opening door"));
+    assert.ok(captured[0].user.includes("inserted right after the selected shot"));
+
+    const rewritten = await writer.rewrite({
+      project,
+      clip: { name: "Hands on clay", seconds: 4, action: "Mina works clay." },
+      directions: "Make it more tactile.",
+      preset: customPreset,
+    }, given);
+    assert.ok(rewritten.action.includes("@Mina"));
+    assert.ok(captured[1].system.includes("SHARED_DIRECTIVE_TOKEN"));
+    assert.ok(captured[1].system.includes("ENHANCER_DIRECTIVE_TOKEN"));
+    assert.equal(captured[1].system.includes("PLANNER_DIRECTIVE_TOKEN"), false);
+
+    const fakePic = { label: "Picture 1 (Main)", blob: new Blob(["img"], { type: "image/jpeg" }), url: "data:image/jpeg;base64,AA==" };
+    const desc = await writer.describeCast({ person: { name: "Mina" }, project, pictures: [fakePic], preset: customPreset }, given);
+    assert.equal(desc, "a young woman in a clay-dusted canvas apron with tied-back dark hair");
+    assert.ok(captured[2].system.includes("SHARED_DIRECTIVE_TOKEN"));
+    assert.ok(captured[2].system.includes("ENHANCER_DIRECTIVE_TOKEN"));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("writer.analyzeShot sends frame, shot context, and timeline check findings with analyzer preset and parses structured feedback", async () => {
+  await assert.rejects(
+    () => writer.analyzeShot({ project: {}, clip: null, pictures: [], findings: [], focus: "" }, { type: "comfyui", url: "", model: "qwen.safetensors", key: "", freeVram: false }),
+    /Select a clip, pause on a rendered frame, or enter a question/i,
+  );
+
+  let capturedGraph = null;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const u = String(url);
+    if (u.endsWith("/upload/image")) return { ok: true, json: async () => ({ name: "frame.jpg", subfolder: "h3take_writer" }) };
+    if (u.endsWith("/prompt")) {
+      capturedGraph = JSON.parse(init.body).prompt;
+      return { ok: true, json: async () => ({ prompt_id: "analyze-1" }) };
+    }
+    if (u.endsWith("/history/analyze-1")) {
+      return {
+        ok: true,
+        json: async () => ({
+          "analyze-1": {
+            outputs: {
+              "4": {
+                text: [JSON.stringify({
+                  summary: "The framing holds clear eye-line, though the background lamp shifts temperature between cuts.",
+                  strengths: ["Clear foreground subject silhouette"],
+                  issues: ["Background wall color drifts from shot 1"],
+                  suggestions: ["Specify warm tungsten desk lamp and brick wall explicitly in action."],
+                  rewriteDirections: "Keep the same warm tungsten desk lamp and red brick backdrop from the previous shot.",
+                })],
+              },
+            },
+          },
+        }),
+      };
+    }
+    throw new Error("Unexpected URL: " + u);
+  };
+
+  try {
+    const fakeFrame = { label: "Current viewer frame at 00:04:12", blob: new Blob(["jpg"], { type: "image/jpeg" }), url: "data:image/jpeg;base64,AA==" };
+    const result = await writer.analyzeShot({
+      project: { format: "16:9", language: "English", style: "35mm warm tungsten" },
+      clip: { name: "Shot 2", seconds: 5, action: "The detective closes the folder on the desk.", camera: "Medium close-up" },
+      before: { action: "The detective enters a brick-walled office lit by a warm tungsten desk lamp." },
+      findings: [{ sev: "bad", badge: "Place", title: "Shot 2 changes the place behind the person", detail: "Wall hue shifted" }],
+      focus: "Check background continuity with Shot 1",
+      frameTime: "00:04:12",
+      pictures: [fakeFrame],
+      preset: writer.BUILTIN_PRESETS.find((p) => p.id === "continuity-fix"),
+    }, { type: "comfyui", url: "", model: "qwen3.5_9b_w4a8_gptq.safetensors", key: "", freeVram: false });
+
+    assert.ok(result.summary.includes("eye-line"));
+    assert.deepEqual(result.strengths, ["Clear foreground subject silhouette"]);
+    assert.deepEqual(result.issues, ["Background wall color drifts from shot 1"]);
+    assert.equal(result.suggestions.length, 1);
+    assert.ok(result.rewriteDirections.includes("tungsten desk lamp"));
+    assert.ok(capturedGraph["2"].inputs.value.includes("Director preset instructions (Continuity & Polish)"));
+    assert.ok(capturedGraph["3"].inputs.prompt.includes("00:04:12"));
+    assert.ok(capturedGraph["3"].inputs.prompt.includes("[FIX] Shot 2 changes the place behind the person"));
+    assert.deepEqual(capturedGraph["3"].inputs["images.image1"], ["10", 0]);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("director timeline planning helpers extract cut context and place planned shots at end or after selected clip", () => {
+  const project = {
+    cast: [{ id: "p1", name: "Mina", file: "mina.png" }],
+    clips: [
+      { id: "c1", name: "Intro", seconds: 4, action: "@Mina opens the workshop.", camera: "Wide", takes: [] },
+      { id: "c2", name: "Outro", seconds: 3, action: "Door closes.", camera: "Medium", takes: [] },
+    ],
+    timeline: [
+      { id: "i2", clip: "c2", start: 96, in: 0, out: 72 },
+      { id: "i1", clip: "c1", start: 0, in: 0, out: 96 },
+    ],
+  };
+  let nextId = 10;
+  const end = (item) => item.start + item.out - item.in;
+  const c = vm.createContext({
+    state: { project, playhead: 24 },
+    uid: (p) => p + (++nextId),
+    clipOf: (id) => project.clips.find((x) => x.id === id),
+    sorted: () => [...project.timeline].sort((a, b) => a.start - b.start),
+    itemEnd: end,
+    sceneEnd: () => Math.max(0, ...project.timeline.map(end)),
+    plannedFrames: (clip) => Math.round((clip.seconds || 5) * 24),
+    linkedRange: (_link, frames) => [0, frames],
+  });
+  functions(c, ["settle", "placeOnTimeline", "castIn", "timelineShotContext", "applyPlannedShots", "directorTargetClip", "clipFindingsFor"]);
+
+  // Context follows timeline start order (Intro then Outro), not raw array order.
+  const ctx = c.timelineShotContext(project);
+  assert.deepEqual([...ctx].map((s) => s.name), ["Intro", "Outro"]);
+
+  // Fallback target clip resolves clip under playhead when nothing is selected.
+  assert.equal(c.directorTargetClip(null)?.id, "c1");
+  assert.equal(c.clipFindingsFor(project.clips[0], [
+    { frame: 10, title: "Intro is soft", detail: "" },
+    { frame: 120, title: "Outro jumps", detail: "" },
+  ]).length, 1);
+
+  // Inserting after Intro places new shots right after frame 96 and shifts Outro forward cleanly.
+  const inserted = c.applyPlannedShots([
+    { name: "Beat A", seconds: 2, action: "@Mina lights the burner.", camera: "Close-up", speaker: "", dialogue: "", sound: "", music: "" },
+    { name: "Beat B", seconds: 2, action: "Steam rises from the kettle.", camera: "Insert", speaker: "", dialogue: "", sound: "", music: "" },
+  ], { placement: "after", afterItemId: "i1", binId: "b1" });
+
+  assert.equal(inserted.placedAfter, true);
+  assert.deepEqual([...inserted.firstClip.cast], ["p1"]);
+  assert.equal(inserted.firstClip.bin, "b1");
+  const ordered = [...c.sorted()].map((i) => ({ name: project.clips.find((x) => x.id === i.clip).name, start: i.start, end: end(i) }));
+  assert.deepEqual(ordered, [
+    { name: "Intro", start: 0, end: 96 },
+    { name: "Beat A", start: 96, end: 144 },
+    { name: "Beat B", start: 144, end: 192 },
+    { name: "Outro", start: 192, end: 264 },
+  ]);
+
+  // Appending at end places after the new scene end (264).
+  const appended = c.applyPlannedShots([
+    { name: "Tag", seconds: 2, action: "Sign swings outside.", camera: "Wide", speaker: "", dialogue: "", sound: "", music: "" },
+  ], { placement: "end" });
+  assert.equal(appended.placedAfter, false);
+  assert.equal(appended.firstItem.start, 264);
+});
+
+test("video-edit maps viewer points and regions accurately across source view, cover fit, and placement crop", () => {
+  // 1. Source view (1:1 visible box)
+  const display = { left: 100, top: 50, width: 640, height: 360 };
+  const visSource = visibleSourceBox([1280, 720], [544, 960], null, true);
+  assert.deepEqual(visSource, { x: 0, y: 0, w: 1, h: 1 });
+  const center = viewerPointToSource(100 + 320, 50 + 180, display, visSource);
+  assert.deepEqual(center, { x: 0.5, y: 0.5 });
+
+  // 2. Timeline view with explicit placement crop on a 1280x720 source inside a 16:9 cut
+  const crop = { x: 0.2, y: 0.1, w: 0.5, h: 0.5 };
+  const visCrop = visibleSourceBox([1280, 720], [1280, 720], crop, false);
+  assert.equal(visCrop.x, 0.2);
+  assert.equal(visCrop.y, 0.1);
+  assert.equal(visCrop.w, 0.5);
+  assert.equal(visCrop.h, 0.5);
+
+  // Dragging across the middle half of the cropped viewer maps into [0.325..0.575] x [0.225..0.475] of source
+  const tl = viewerPointToSource(100 + 160, 50 + 90, display, visCrop);
+  const br = viewerPointToSource(100 + 480, 50 + 270, display, visCrop);
+  assert.ok(Math.abs(tl.x - 0.325) < 1e-5 && Math.abs(tl.y - 0.225) < 1e-5);
+  assert.ok(Math.abs(br.x - 0.575) < 1e-5 && Math.abs(br.y - 0.475) < 1e-5);
+
+  // Reverse mapping back to viewer coordinates matches the dragged rectangle
+  const mapped = sourceRegionToViewer({ x: tl.x, y: tl.y, w: br.x - tl.x, h: br.y - tl.y }, display, visCrop);
+  assert.ok(Math.abs(mapped.left - 160) < 0.5);
+  assert.ok(Math.abs(mapped.top - 90) < 0.5);
+  assert.ok(Math.abs(mapped.width - 320) < 0.5);
+  assert.ok(Math.abs(mapped.height - 180) < 0.5);
+  assert.equal(mapped.clipped, false);
+
+  // Region extending outside the active placement crop flags clipped=true
+  const outsideCrop = sourceRegionToViewer({ x: 0.05, y: 0.05, w: 0.3, h: 0.3 }, display, visCrop);
+  assert.equal(outsideCrop.clipped, true);
+});
+
+test("video-edit pixel coordinate conversions, keyboard nudging, range validation, outpaint, and payload builder", () => {
+  const px = regionToPixels({ x: 0.25, y: 0.5, w: 0.5, h: 0.25 }, [640, 352]);
+  assert.deepEqual(px, { x: 160, y: 176, w: 320, h: 88 });
+  const back = pixelsToRegion(px, [640, 352]);
+  assert.deepEqual(regionToPixels(back, [640, 352]), px);
+
+  // Keyboard nudge (+10px right, +10px down) and resize (+16px wide, -8px tall)
+  const moved = nudgeRegion(back, 10, 10, 0, 0, [640, 352]);
+  assert.deepEqual(regionToPixels(moved, [640, 352]), { x: 170, y: 186, w: 320, h: 88 });
+  const resized = nudgeRegion(moved, 0, 0, 16, -8, [640, 352]);
+  assert.deepEqual(regionToPixels(resized, [640, 352]), { x: 170, y: 186, w: 336, h: 80 });
+
+  // Edit range validation (2..15s at 24 fps)
+  assert.equal(validateEditRange(24, 96, 124, 24).ok, true);
+  assert.equal(validateEditRange(0, 47, 124, 24).ok, false);
+  assert.equal(validateEditRange(0, 361, 400, 24).ok, false);
+  assert.equal(validateEditRange(50, 50, 124, 24).ok, false);
+  assert.equal(validateEditRange(0, 100, 36, 24).ok, false);
+  assert.deepEqual(initialEditRange({ a: 0, b: 500 }, 500, 24), { a: 0, b: 360, clamped: true });
+
+  // Outpaint layout & presets
+  const op169 = outpaintPresetForRatio([544, 960], 16 / 9);
+  assert.ok(op169.left > 0 && op169.right > 0 && op169.top === 0 && op169.bottom === 0);
+  assert.equal(validateOutpaint(op169).ok, true);
+  const lay = outpaintLayout({ left: 0.25, right: 0.25, top: 0, bottom: 0 }, [640, 352]);
+  assert.deepEqual([lay.outWidth, lay.outHeight, lay.padLeft, lay.padRight], [960, 352, 160, 160]);
+
+  // Payload builder for region, crop repaint, outpaint, and rejected combinations
+  const regPayload = buildPromptEditPayload({
+    take: "t1", inFrame: 24, outFrame: 96, totalFrames: 124,
+    prompt: "Replace mug with lantern", scope: "region",
+    region: { x: 0.2, y: 0.2, w: 0.3, h: 0.3 }, feather: 10, cropRepaint: true,
+  });
+  assert.equal(regPayload.ok, true);
+  assert.equal(regPayload.edit.region.crop_repaint, true);
+  assert.equal(regPayload.edit.region.feather, 10);
+
+  const badFirstCrop = buildPromptEditPayload({
+    take: "t1", inFrame: 24, outFrame: 96, totalFrames: 124,
+    prompt: "Sharpen face", scope: "region",
+    region: { x: 0.2, y: 0.2, w: 0.3, h: 0.3 }, cropRepaint: true, first: { file: "a.png" },
+  });
+  assert.equal(badFirstCrop.ok, false);
+
+  const opPayload = buildPromptEditPayload({
+    take: "t1", inFrame: 0, outFrame: 72, totalFrames: 124,
+    prompt: "Extend coastline", scope: "outpaint",
+    outpaint: { left: 0.25, right: 0.25, top: 0, bottom: 0 }, feather: 8,
+  });
+  assert.equal(opPayload.ok, true);
+  assert.equal(opPayload.edit.outpaint.left, 0.25);
 });

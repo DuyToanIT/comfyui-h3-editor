@@ -20,6 +20,10 @@ export function formatJobMeta(job, currentFolder = null) {
   }
   if (job.kind === "prop") {
     tags.push("4 MP " + (job.quality || "prop"));
+  } else if (job.kind === "voice") {
+    tags.push("Voice Lab");
+  } else if (job.audio_edit) {
+    tags.push("Redo sound");
   } else if (job.kind === "sprite") {
     tags.push(job.quality === "finish" || job.quality === "final" ? "Final sprite" : "Sprite draft");
     if (job.sprite?.direction) tags.push(job.sprite.direction);
@@ -30,6 +34,7 @@ export function formatJobMeta(job, currentFolder = null) {
       : job.quality === "final" ? "Final" : "Draft";
     tags.push(job.part ? q + " · partial" : job.edit ? q + " · edit" : q);
   }
+  if (job.seed_hunt && job.seed != null) tags.push("Seed " + job.seed);
   if (Array.isArray(job.size) && job.size.length === 2) tags.push(job.size[0] + "×" + job.size[1]);
   if (job.frames && job.frames > 1) tags.push(job.frames + "f");
   if (job.folder && currentFolder && job.folder !== currentFolder) {

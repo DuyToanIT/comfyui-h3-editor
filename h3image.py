@@ -27,6 +27,29 @@ SIZES = {
 }
 
 TURNAROUND_VIEWS = ("front", "side", "back", "left")
+REFERENCE_SHEETS = {
+    "character_sheet": (
+        "A single 2-by-2 character reference sheet of the same subject in all four panels.",
+        "Keep the identity, costume, palette, and art style of <Picture 1>.",
+        "Top left: neutral full-body front view. Top right: neutral full-body right profile. "
+        "Bottom left: neutral full-body back view. Bottom right: close-up of the face. "
+        "Match proportions, hair, outfit and accessories between views. Use even lighting, a neutral background, "
+        "equal cells and clear gutters. Leave space around each view. No labels, borders or extra subjects.",
+    ),
+    "environment_sheet": (
+        "A reference sheet with four views of the same location, arranged in a 2-by-2 grid.",
+        "Use <Picture 1> as the source for the architecture, layout, lighting and palette.",
+        "Top left: wide establishing view. Top right: reverse angle. Bottom left: side angle. "
+        "Bottom right: a close-up of a key location detail. Preserve the geography and fixed landmarks from "
+        "every perspective. Match materials and time of day. No captions or decorative borders.",
+    ),
+    "camera_layout": (
+        "A single overhead camera layout for a film scene, viewed straight down.",
+        "Lay out the same place shown in <Picture 1>, keeping the relative positions of major landmarks.",
+        "Draw the floor plan and the main subject positions, with separate camera symbols and arrows indicating "
+        "where each lens points. Keep paths, entrances and sight lines legible against a plain background.",
+    ),
+}
 
 
 def validate_native_size(width, height):
@@ -144,6 +167,23 @@ def turnaround_prompt(view, description="", style="", camera="rpg", proportions=
         "Centered on a plain pure white background, head to feet fully in frame with clear margins. "
         "No floor, no shadow, no text, no extra figures."
     )
+    return " ".join(parts)
+
+
+def reference_sheet_prompt(kind, description="", style="", has_reference=False):
+    """Prompt an image reference for character, environment or camera blocking."""
+    header, reference, layout = REFERENCE_SHEETS[kind]
+    description = str(description or "").strip().rstrip(".")
+    if not description and not has_reference:
+        raise ValueError("Describe the subject or choose a reference picture.")
+    parts = [header]
+    if has_reference:
+        parts.append(reference)
+    if description:
+        parts.append(description + ".")
+    if style and style.strip():
+        parts.append(style.strip().rstrip(".") + " style.")
+    parts.append(layout)
     return " ".join(parts)
 
 

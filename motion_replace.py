@@ -212,6 +212,7 @@ def composite_plate_harmonized(
     feather_sigma=4.0,
     harm_sigma=24.0,
     collar_outer_px=36,
+    strict_outside=False,
 ):
     """Zero-halo, zero-flyaway source-plate compositor in [0, 1] float32 RGB space ([N, H, W, 3]).
 
@@ -261,6 +262,18 @@ def composite_plate_harmonized(
 
     for i in range(N):
         ms = m_src[i]
+        if strict_outside:
+            if not ms.any():
+                out[i] = src[i]
+                continue
+            try:
+                from . import video_edit
+            except ImportError:
+                import video_edit
+            alpha = video_edit.inward_feathered_alpha(ms, float(max(0.0, feather_sigma)))[..., None]
+            out[i] = np.where(alpha > 0.0, np.clip(gen[i] * alpha + src[i] * (1.0 - alpha), 0.0, 1.0), src[i])
+            continue
+
         mg = m_gen[i] if m_gen is not None else ms
         if not ms.any() and not mg.any():
             out[i] = src[i]

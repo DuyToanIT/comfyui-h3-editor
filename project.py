@@ -12,6 +12,7 @@ import time
 import uuid
 
 try:
+    from . import captions
     from . import h3image
     from . import hybrid
     from . import sprite
@@ -19,9 +20,12 @@ try:
     from . import style_timeline
     from . import vosr2
     from . import motion_replace
+    from . import video_edit
     from . import patches as patching
+    from . import grading
     from .prompting import compose_prompt, compose_reference_prompt
 except ImportError:
+    import captions
     import h3image
     import hybrid
     import sprite
@@ -29,7 +33,9 @@ except ImportError:
     import style_timeline
     import vosr2
     import motion_replace
+    import video_edit
     import patches as patching
+    import grading
     from prompting import compose_prompt, compose_reference_prompt
 
 FPS = 24
@@ -2070,6 +2076,64 @@ def wire_motion_plate(graph, motion):
     graph["18"]["inputs"]["images"] = ["250", 0]
 
 
+def _video_edit_mode(edit):
+    if not isinstance(edit, dict) or edit.get("motion"):
+        return None
+    if edit.get("region"):
+        return "crop_repaint" if edit["region"].get("crop_repaint") else "region"
+    if edit.get("outpaint"):
+        return "outpaint"
+    return None
+
+
+def _video_edit_mask_node(source_ref, edit, width, height):
+    mode = _video_edit_mode(edit)
+    inputs = {
+        "source_video": list(source_ref),
+        "mode": mode,
+        "target_width": int(width),
+        "target_height": int(height),
+    }
+    if mode in ("region", "crop_repaint"):
+        reg = edit["region"]
+        inputs.update({"x": reg["x"], "y": reg["y"], "w": reg["w"], "h": reg["h"]})
+    elif mode == "outpaint":
+        op = edit["outpaint"]
+        inputs.update({
+            "pad_left": op["left"], "pad_right": op["right"],
+            "pad_top": op["top"], "pad_bottom": op["bottom"],
+        })
+    return dict(class_type="H3EditMask", inputs=inputs)
+
+
+def _wire_video_edit_plate(graph, edit):
+    mode = _video_edit_mode(edit)
+    if not mode or "240" not in graph:
+        return
+    feather = float((edit.get("region") or edit.get("outpaint") or {}).get("feather", video_edit.DEFAULT_FEATHER_PX))
+    src_node = "241" if "241" in graph else "240"
+    graph["250"] = dict(class_type="H3CompositeSourcePlate", inputs={
+        "generated": list(graph["18"]["inputs"]["images"]),
+        "source": [src_node, 0],
+        "source_mask": [src_node, 1],
+        "src_expand_px": 0,
+        "gen_expand_px": 0,
+        "feather_sigma": feather,
+        "strict_outside": True,
+    })
+    graph["18"]["inputs"]["images"] = ["250", 0]
+    if mode == "crop_repaint":
+        reg = edit["region"]
+        graph["251"] = dict(class_type="H3PasteEditRegion", inputs={
+            "generated": ["250", 0],
+            "source": ["213", 0],
+            "x": reg["x"], "y": reg["y"], "w": reg["w"], "h": reg["h"],
+            "meta": ["240", 2],
+            "feather_px": feather,
+        })
+        graph["18"]["inputs"]["images"] = ["251", 0]
+
+
 def render_graph(project, folder, clip, take, quality, seed, available=None, patches=None, finish=None, edit=None,
                  finish_window=None, check_cache=None):
     """One clip as a ComfyUI graph, saved as its own file in the project.
@@ -2111,6 +2175,20 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
     multi_window = bool(active_motion and exact_motion_frames > single_max)
 
     width, height, enlarged = render_size(project, quality)
+    target_refine_size = refine_size(project)
+    edit_mode = _video_edit_mode(edit)
+    if edit_mode and edit.get("source_size"):
+        sw, sh = (int(v) for v in edit["source_size"][:2])
+        if edit_mode == "region":
+            aspect_w, aspect_h = sw, sh
+        elif edit_mode == "crop_repaint":
+            cb = video_edit.crop_repaint_box(edit["region"], sw, sh)
+            aspect_w, aspect_h = cb["width"], cb["height"]
+        else:
+            op_layout = video_edit.outpaint_pixel_layout(edit["outpaint"], sw, sh)
+            aspect_w, aspect_h = op_layout["out_width"], op_layout["out_height"]
+        width, height = video_edit.fit_grid_size(aspect_w, aspect_h, width, height)
+        target_refine_size = video_edit.fit_grid_size(aspect_w, aspect_h, *target_refine_size)
     config = sprite.settings(clip.get("sprite"))
     if config:
         if clip.get("link"):
@@ -2345,13 +2423,46 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
             "file": "/".join(filter(None, (edit["subfolder"], edit["file"]))),
             "first": edit["in"], "last": edit["out"], "reference_only": True,
         })
-        take_inputs["ref_videos.ref_video_0"] = ["213", 0]
-        take_inputs["prompt"] = (
-            "Edit <Video 1>. Preserve its motion, timing and framing wherever the requested change allows.\n"
-            + ("<Picture 1> is the replacement first frame. Carry its visual changes through the shot.\n"
-               if clip.get("first") else "")
-            + edit["prompt"]
-        )
+        if edit_mode:
+            graph["240"] = _video_edit_mask_node(["213", 0], edit, size["width"], size["height"])
+            graph["260"] = dict(class_type="H3SliceBatch", inputs={
+                "start": 0, "length": length, "images": ["240", 0], "mask": ["240", 1],
+            })
+            take_inputs["ref_videos.ref_video_0"] = ["260", 0]
+            if edit_mode == "outpaint":
+                take_inputs["prompt"] = (
+                    "Extend <Video 1> seamlessly into the outpainted canvas margins. "
+                    "Keep the original interior scene, motion, framing and lighting unchanged.\n"
+                    + edit["prompt"]
+                )
+            elif edit_mode == "crop_repaint":
+                take_inputs["prompt"] = (
+                    "Edit the masked detail inside <Video 1>. "
+                    "Preserve the surrounding context, lighting, framing and motion outside the masked area.\n"
+                    + edit["prompt"]
+                )
+            else:
+                take_inputs["prompt"] = (
+                    "Edit only the masked region of <Video 1>. "
+                    "Preserve everything outside the masked region, including framing, motion and lighting.\n"
+                    + ("<Picture 1> is the replacement first frame. Carry its visual changes inside the masked region.\n"
+                       if clip.get("first") else "")
+                    + edit["prompt"]
+                )
+            graph["245"] = dict(class_type="H3ApplyEditMask", inputs={
+                "latent": ["10", 1], "vae": ["3", 0],
+                "source_video": ["260", 0], "mask": ["260", 1],
+                "overlap_frames": 0,
+            })
+            graph["15"]["inputs"]["latent_image"] = ["245", 0]
+        else:
+            take_inputs["ref_videos.ref_video_0"] = ["213", 0]
+            take_inputs["prompt"] = (
+                "Edit <Video 1>. Preserve its motion, timing and framing wherever the requested change allows.\n"
+                + ("<Picture 1> is the replacement first frame. Carry its visual changes through the shot.\n"
+                   if clip.get("first") else "")
+                + edit["prompt"]
+            )
     if config and not config.get("motion"):
         guide = config.get("guide")
         if guide:
@@ -2473,7 +2584,8 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
             else ((family_lora == "lora_text" and profile.get("refine_sigmas_text"))
                   or profile.get("refine_sigmas") or profile["refine_from"])
         )
-        add_refine(graph, refine_size(project) if enlarged else (width, height), tail, models["latent_upscaler"])
+        p2_size = target_refine_size if enlarged else (width, height)
+        add_refine(graph, p2_size, tail, models["latent_upscaler"])
         if "248" in graph:
             # Feed the SwapGuard-verified Pass-1 latent into Pass-2 upscaling.
             graph["82"]["inputs"]["samples"] = ["248", 0]
@@ -2481,6 +2593,21 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
             # Keep background noise_mask=0 during Pass-2 1088p Refine for clean masked replacement.
             graph["246"] = dict(class_type="H3ApplyEditMask", inputs={
                 "latent": ["80", 1], "vae": ["3", 0], "source_video": ["260", 0], "mask": ["260", 1],
+                "overlap_frames": 0,
+            })
+            graph["83"]["inputs"]["take"] = ["246", 0]
+        elif edit_mode and "260" in graph:
+            if tuple(p2_size) != (size["width"], size["height"]):
+                graph["241"] = _video_edit_mask_node(["213", 0], edit, p2_size[0], p2_size[1])
+                graph["261"] = dict(class_type="H3SliceBatch", inputs={
+                    "start": 0, "length": length, "images": ["241", 0], "mask": ["241", 1],
+                })
+                p2_slice = "261"
+            else:
+                p2_slice = "260"
+            graph["246"] = dict(class_type="H3ApplyEditMask", inputs={
+                "latent": ["80", 1], "vae": ["3", 0],
+                "source_video": [p2_slice, 0], "mask": [p2_slice, 1],
                 "overlap_frames": 0,
             })
             graph["83"]["inputs"]["take"] = ["246", 0]
@@ -2499,16 +2626,20 @@ def render_graph(project, folder, clip, take, quality, seed, available=None, pat
     sharp_detail = float(active_motion.get("sharp_detail", SHARP_DETAIL)) if active_motion else SHARP_DETAIL
     if use_sharp and is_fast_sharp:
         # F2 recipe: upscale 768p generation via RelayVSR 2x (detail=0.85) FIRST, then composite lossless 1080p plate!
-        add_sharp(graph, refine_size(project), available, detail=sharp_detail)
+        add_sharp(graph, target_refine_size, available, detail=sharp_detail)
         if active_motion:
             wire_motion_plate(graph, active_motion)
     else:
         if active_motion:
             wire_motion_plate(graph, active_motion)
         if use_sharp:
-            add_sharp(graph, refine_size(project), available, detail=sharp_detail)
+            add_sharp(graph, target_refine_size, available, detail=sharp_detail)
+        if edit_mode:
+            _wire_video_edit_plate(graph, edit)
     if finish:
         start_from_take(graph, clip, finish, length, finish_window)
+        if edit_mode:
+            graph.pop("245", None)
     markers = style_timeline.schedule(clip.get("style_markers"), length, project.get("style", ""))
     if markers:
         # Each style prefixes the same shot text, so content, cast and speech stay constant.
@@ -2896,12 +3027,18 @@ def export_plan(project, scale=1.0, span=None):
         end = cursor
     stop = end if last is None else last
     effects = [e for e in project.get("effects") or [] if e["start"] < stop and e["start"] + e["frames"] > first]
+    grade_note = grading.grade_summary(project.get("grade"))
+    cap = captions.project_captions(project) if project.get("captions") else None
+    cap_cues = captions.clip_cues(cap["cues"], first, stop) if cap else []
     return {"width": scaled(width, scale), "height": scaled(height, scale), "frames": stop - first, "seconds": round((stop - first) / float(FPS), 2),
             **({"range": {"from": first, "to": stop}} if span is not None else {}),
+            **({"grade": grade_note} if grade_note else {}),
             "clips": placed - missing, "drafts": drafts, "missing": missing, "gaps": gaps,
             "effects": sum(1 for e in effects if active_take(e)),
             "effects_missing": sum(1 for e in effects if not active_take(e)),
-            "effects_stale": sum(1 for e in effects if effect_stale(project, e))}
+            "effects_stale": sum(1 for e in effects if effect_stale(project, e)),
+            "captions": len(cap_cues),
+            "captions_burn_in": bool(cap_cues and cap["enabled"] and cap["burn_in"])}
 
 
 def scaled(side, scale):
@@ -2910,7 +3047,7 @@ def scaled(side, scale):
 
 
 def export_command(project, paths, out_path, width=None, height=None, scale=1.0, quality="high", sound_paths=None,
-                   effect_paths=None, span=None):
+                   effect_paths=None, span=None, lut_path=None, caption_overlay=None):
     """ffmpeg arguments that join the timeline's rendered clips. Gaps become black and silence.
 
     paths maps a clip id to the file of its active take. Clips with no render
@@ -3085,6 +3222,9 @@ def export_command(project, paths, out_path, width=None, height=None, scale=1.0,
         chains.append("[%s]atrim=start_sample=%d:end_sample=%d,asetpts=PTS-STARTPTS[rangea]" % (
             audio, first * 48000 // FPS, last * 48000 // FPS))
         video, audio = "rangev", "rangea"
+    video = grading.append_export_filter(chains, video, project.get("grade"), lut_path=lut_path, fps=FPS)
+    if caption_overlay:
+        video = captions.append_overlay_filter(args, chains, video, caption_overlay, FPS)
     args += ["-filter_complex", ";".join(chains), "-map", "[%s]" % video, "-map", "[%s]" % audio,
              "-c:v", "libx264", "-crf", str(EXPORT_QUALITY[quality]), "-pix_fmt", "yuv420p", "-c:a", "aac", "-b:a", "192k",
              "-movflags", "+faststart", out_path]
@@ -3155,6 +3295,8 @@ def slice_project(project, first, last):
         if new["frames"] >= 1:
             effects.append(new)
     out["effects"] = effects
+    if project.get("captions"):
+        out["captions"] = captions.slice_captions(project["captions"], first, last)
     return out
 
 
@@ -3547,7 +3689,7 @@ CLIP_FIELDS = ("name", "action", "camera", "speaker", "dialogue", "sound", "musi
                "first", "last", "language", "track", "bin", "profile", "loras", "style_markers", "mid_guides", "sprite", "motion")
 TEXT_FIELDS = ("name", "action", "camera", "speaker", "dialogue", "sound", "music", "language")
 PROJECT_FIELDS = ("style", "format", "language", "profile", "loras", "patches", "hybrid", "realism", "checkpoints", "text_encoder", "text_projection", "text_conditioner",
-                  "vae", "audio_vae", "sizes")
+                  "vae", "audio_vae", "sizes", "grade")
 # The model files set_project names, and their keys in the project's models. A projection only
 # applies to a 4B or 8B text encoder; one that does not fit it gives way to one that does.
 PROJECT_MODEL_FIELDS = {**PROJECT_ENCODERS, "text_projection": "projection", "text_conditioner": "conditioner"}
@@ -3568,6 +3710,10 @@ REFMOD_PREFIX = "refmod:"
 CAST_PICTURES = 8
 H3_PICTURES = 9
 PICTURES = (".png", ".jpg", ".jpeg", ".webp")
+SOUNDS = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac")
+AUDIO_EDIT_MODES = ("replace", "mute", "regenerate")
+AUDIO_REGEN_MIN_SECONDS = 2
+AUDIO_REGEN_MAX_SECONDS = 15
 BIN_FIELDS = ("name",)
 LINK_MODES = ("extend_after", "extend_before", "bridge", "merge")
 # How a bridge reaches the next clip: on a short run of its first frames (see end_hold), on its first frame alone,
@@ -4221,6 +4367,62 @@ def split_item(project, item_id, frame):
     return right
 
 
+LRC_TIME = re.compile(r"\[(\d{1,3}):([0-5]?\d)(?:[.:](\d{1,3}))?\]")
+LRC_OFFSET = re.compile(r"\[offset:\s*([+-]?\d{1,9})\s*\]", re.IGNORECASE)
+
+
+def split_at_lyrics(project, sound_id, lrc):
+    """Split rendered picture at lyric times from the selected sound's source file."""
+    if not isinstance(lrc, str) or len(lrc) > 200_000:
+        raise ValueError("Send timestamped LRC text with up to 200,000 characters.")
+    sound = find_sound(project, sound_id)
+    times = []
+    offset = 0
+    for line in lrc.lstrip("\ufeff").splitlines():
+        line = line.strip()
+        adjust = LRC_OFFSET.fullmatch(line)
+        if adjust:
+            offset = int(adjust[1]) / 1000
+        series = []
+        while match := LRC_TIME.match(line):
+            fraction = float("0." + match[3]) if match[3] else 0
+            series.append(int(match[1]) * 60 + int(match[2]) + fraction)
+            line = line[match.end():].lstrip()
+        if line:
+            times.extend(series)
+    if not times:
+        raise ValueError("Add LRC lines with timestamps such as [00:04.25].")
+    if len(times) > 2000:
+        raise ValueError("Cut to lyrics takes up to 2,000 timestamps.")
+    latest = sound["start"] + sound["frames"]
+    frames = sorted({sound["start"] + round((seconds - offset - sound.get("offset", 0)) * FPS) for seconds in times})
+    rendered = {clip["id"] for clip in project.get("clips", []) if active_take(clip)}
+    cuts, skipped = [], 0
+    for frame in frames:
+        if not sound["start"] <= frame < latest:
+            continue
+        playing = [item for item in project.get("timeline", []) if item["start"] <= frame < item_end(item)]
+        if len(playing) != 1 or playing[0]["clip"] not in rendered:
+            skipped += 1
+            continue
+        item = playing[0]
+        head, tail = frame - item["start"], item_end(item) - frame
+        if not head:
+            continue   # the picture already cuts here
+        speed = clean_speed(item.get("speed"))
+        first = round(item["in"] + head * speed)
+        if (not item["in"] < first < item["out"] or
+                item_length(dict(item, out=first)) != head or item_length(dict(item, **{"in": first})) != tail or
+                (item.get("gain", 1) > 0 and (head < item.get("fade_in", 0) or tail < item.get("fade_out", 0)))):
+            skipped += 1
+            continue
+        right = split_item(project, item["id"], frame)
+        item.pop("fade_out", None)
+        right.pop("fade_in", None)
+        cuts.append({"frame": frame, "item": right["id"]})
+    return {"cuts": cuts, "skipped": skipped}
+
+
 def gap_at(project, frame):
     end = 0
     for item in ordered(project):
@@ -4735,6 +4937,13 @@ def set_project(project, fields):
             else:
                 project.pop("hybrid", None)
             continue
+        if key == "grade":
+            cleaned = grading.clean_grade(value)
+            if cleaned is not None:
+                project["grade"] = cleaned
+            else:
+                project.pop("grade", None)
+            continue
         if key in PROJECT_MODEL_FIELDS:
             # A file as ComfyUI lists it, or None for the first one installed.
             if value is not None and (not isinstance(value, str) or not value.strip()):
@@ -5245,15 +5454,205 @@ def prompt_edit(clip, edit, available=None, detect_style=None):
     if not isinstance(prompt, str) or (motion is None and not prompt.strip()) or len(prompt) > 12000:
         raise ValueError("write an edit prompt of up to 12,000 characters")
     picture = clean_asset(edit.get("first"), "the replacement first frame")
+    region = video_edit.clean_region(edit.get("region"))
+    outpaint = video_edit.clean_outpaint(edit.get("outpaint"))
+    if region is not None and outpaint is not None:
+        raise ValueError("choose either a region mask or canvas outpaint, not both")
+    if motion is not None and (region is not None or outpaint is not None):
+        raise ValueError("motion transfer cannot be combined with a region mask or canvas outpaint")
+    if picture and (outpaint is not None or (region is not None and region.get("crop_repaint"))):
+        raise ValueError("replacement first frame is not supported with canvas outpaint or close-up crop repaint")
     info = {"take": source["id"], "in": first, "out": last, "prompt": prompt.strip(),
             "file": source["file"], "subfolder": source.get("subfolder", ""), "frames": source["frames"]}
+    if source.get("size"):
+        info["source_size"] = list(source["size"])
     if picture:
         info["first"] = picture
+    if region is not None:
+        info["region"] = region
+    if outpaint is not None:
+        info["outpaint"] = outpaint
     if motion is not None:
         if not isinstance(motion, dict) or picture:
             raise ValueError("motion transfer takes a character image and a motion strength")
         info["motion"] = resolve_motion_runtime(motion, available, detect_style=detect_style)
     return source, info
+
+
+def clean_audio_edit(clip, edit):
+    """Validate and normalize a non-destructive audio edit against a source take."""
+    if not isinstance(edit, dict):
+        raise ValueError("send an audio edit with a source take, mode, and optional in and out frames")
+    source = next((take for take in clip.get("takes", []) if take.get("id") == edit.get("take")), None)
+    if not source:
+        raise ValueError("choose an existing take to edit audio")
+    total = source.get("frames")
+    if type(total) is not int or total <= 0:
+        raise ValueError("the source take has no valid frame count")
+    mode = edit.get("mode")
+    if mode not in AUDIO_EDIT_MODES:
+        raise ValueError("audio edit mode must be replace, mute or regenerate")
+    first, last = edit.get("in"), edit.get("out")
+    if first is None and last is None:
+        first, last = 0, total
+    elif type(first) is not int or type(last) is not int or not 0 <= first < last <= total:
+        raise ValueError("the audio edit range must fall inside the source take")
+    info = {"take": source["id"], "mode": mode, "in": first, "out": last, "frames": total,
+            "file": source["file"], "subfolder": source.get("subfolder", "")}
+    if mode == "replace":
+        audio = clean_asset(edit.get("audio"), "the replacement audio")
+        if not audio:
+            raise ValueError("upload replacement audio to replace this range")
+        if "/" in audio["file"] or "\\" in audio["file"] or audio["file"] in (".", ".."):
+            raise ValueError("the replacement audio filename is invalid")
+        if not audio["file"].lower().endswith(SOUNDS):
+            raise ValueError("use a WAV, MP3, FLAC, M4A, OGG, OPUS or AAC audio file")
+        info["audio"] = audio
+        raw_name = edit.get("name")
+        if isinstance(raw_name, str) and raw_name.strip():
+            clean_name = raw_name.strip().replace("\\", "/").split("/")[-1][:200]
+            if clean_name:
+                info["name"] = clean_name
+    elif mode == "regenerate":
+        if edit.get("audio") is not None:
+            raise ValueError("regenerate audio does not take an uploaded audio file")
+        if not AUDIO_REGEN_MIN_SECONDS * FPS <= last - first <= AUDIO_REGEN_MAX_SECONDS * FPS:
+            raise ValueError("select between %s and %s seconds of the source take to regenerate audio"
+                             % (AUDIO_REGEN_MIN_SECONDS, AUDIO_REGEN_MAX_SECONDS))
+        prompt = edit.get("prompt", "")
+        if not isinstance(prompt, str) or not prompt.strip() or len(prompt) > 12000:
+            raise ValueError("write a sound or dialogue prompt of up to 12,000 characters")
+        info["prompt"] = prompt.strip()
+    elif edit.get("audio") is not None:
+        raise ValueError("mute does not take replacement audio")
+    return source, info
+
+
+def audio_edit_prompt(prompt_text):
+    """Prompt framing for H3 ref2va audio regeneration conditioned on <Video 1>."""
+    return (
+        "Regenerate the audio for <Video 1>. Preserve the motion, timing, lip movement and pacing of <Video 1>, "
+        "and replace its sound with the requested audio.\n"
+        + str(prompt_text).strip()
+    )
+
+
+def plan_audio_regenerate(project, folder, clip_id, audio_edit, seed=None, available=None, patches=None):
+    """Plan an H3 prompt-edit render graph whose generated movie serves as replacement audio for [in, out)."""
+    clip = find_clip(project, clip_id)
+    if any(j["clip"] == clip_id for j in project.get("pending", [])):
+        raise ValueError("%s is already rendering" % clip["name"])
+    payload = dict(audio_edit, mode="regenerate") if isinstance(audio_edit, dict) else audio_edit
+    source, info = clean_audio_edit(clip, payload)
+    if seed in (None, ""):
+        seed = clip.get("seed")
+    if seed in (None, ""):
+        seed = random.randrange(2 ** 31)
+    take = new_id("t")
+    synth_clip = {
+        "id": clip_id,
+        "name": clip["name"],
+        "profile": clip.get("profile"),
+        "loras": clip.get("loras"),
+        "action": info["prompt"],
+    }
+    graph_edit = {
+        "take": source["id"],
+        "in": info["in"],
+        "out": info["out"],
+        "prompt": info["prompt"],
+        "file": info["file"],
+        "subfolder": info["subfolder"],
+        "frames": info["frames"],
+    }
+    graph = render_graph(project, folder, synth_clip, take, "draft", int(seed), available, patches, edit=graph_edit)
+    graph["10"]["inputs"]["prompt"] = audio_edit_prompt(info["prompt"])
+    # Picture frames are copied bit-for-bit from the source take, so sampled video latents do not align.
+    graph.pop("20", None)
+    job = {
+        "clip": clip_id,
+        "take": take,
+        "quality": source.get("quality") or ("footage" if clip.get("kind") == "footage" else "draft"),
+        "seed": int(seed),
+        "saved": {k: copy.deepcopy(clip.get(k)) for k in SAVED_FIELDS},
+        "models": dict(
+            render_models(graph),
+            profile=render_profile(project, available, synth_clip, "draft")[0],
+            profile_title=render_profile(project, available, synth_clip, "draft")[1]["title"],
+            steps=sigma_steps(graph["12"]),
+            sampler=(graph["11"]["inputs"].get("sampler_name")
+                     or graph["11"]["inputs"].get("sampler")
+                     or graph["11"]["class_type"]),
+        ),
+        "size": list(take_size(project, source)),
+        "frames": info["out"] - info["in"],
+        "audio_edit": info,
+        "source_take": {
+            "id": source["id"],
+            "file": source["file"],
+            "subfolder": source.get("subfolder") or "",
+            "frames": source["frames"],
+        },
+    }
+    if source.get("source"):
+        job["source"] = source["source"]
+    return job, graph
+
+
+AUDIO_EDIT_COPY_FIELDS = ("clip", "saved", "models", "upscale", "size", "upscaled", "upscaler",
+                          "detail", "finished", "source", "final_ranges", "sprite", "edit")
+
+
+def build_audio_edit_take(source, take_id, file, subfolder, info, edit):
+    """Build an alternate take derived from source after an audio-only edit, keeping picture metadata intact."""
+    take = {
+        "id": take_id,
+        "file": file,
+        "subfolder": subfolder or "",
+        "poster": info["poster"],
+        "frames": int(info["frames"]),
+        "quality": source.get("quality") or "footage",
+        "seed": source.get("seed"),
+    }
+    for key in AUDIO_EDIT_COPY_FIELDS:
+        if key in source and source[key] is not None:
+            take[key] = copy.deepcopy(source[key])
+    if info.get("size") and not take.get("size"):
+        take["size"] = list(info["size"])
+    if info.get("strip"):
+        take["strip"] = info["strip"]
+    meta = {
+        "take": source["id"],
+        "mode": edit["mode"],
+        "in": int(edit["in"]),
+        "out": int(edit["out"]),
+    }
+    if edit["mode"] == "replace":
+        meta["audio"] = copy.deepcopy(edit["audio"])
+        if edit.get("name"):
+            meta["name"] = edit["name"]
+    elif edit["mode"] == "regenerate":
+        if edit.get("prompt"):
+            meta["prompt"] = edit["prompt"]
+        if edit.get("seed") is not None:
+            meta["seed"] = int(edit["seed"])
+    take["audio_edit"] = meta
+    return take
+
+
+def attach_audio_edit_take(project, clip_id, source_take_id, take, expected_source=None):
+    """Append an audio-edited alternate take without changing the clip's active take or timeline cut."""
+    clip = find_clip(project, clip_id)
+    source = next((t for t in clip.get("takes", []) if t.get("id") == source_take_id), None)
+    if source is None:
+        raise KeyError("no take %s on clip %s" % (source_take_id, clip_id))
+    if expected_source is not None:
+        actual = (source.get("file"), source.get("subfolder") or "", source.get("frames"))
+        wanted = (expected_source.get("file"), expected_source.get("subfolder") or "", expected_source.get("frames"))
+        if actual != wanted:
+            raise ValueError("the source take changed while editing audio")
+    clip.setdefault("takes", []).append(take)
+    return take
 
 
 def _edit_latent_frames(edit):
@@ -5369,6 +5768,9 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
         seed = random.randrange(2 ** 31)
 
     fallback = _finish_fallback_reason(work_project, work_clip, base_draft, available, has_latents)
+    orig_size = list(take_size(project, orig_source))
+    edit_region = video_edit.clean_region(edit_meta.get("region"))
+    edit_outpaint = video_edit.clean_outpaint(edit_meta.get("outpaint"))
     take = new_id("t")
     if fallback is None:
         draft_latent_frames = _edit_latent_frames(edit_meta)
@@ -5378,11 +5780,16 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
         ref_last = min(edit_out, edit_in + grid_in + grid_len)
         render_edit = {"take": orig_source["id"], "in": ref_first, "out": ref_last,
                        "prompt": edit_meta.get("prompt", ""), "file": orig_source["file"],
-                       "subfolder": orig_source.get("subfolder", ""), "frames": orig_source["frames"]}
+                       "subfolder": orig_source.get("subfolder", ""), "frames": orig_source["frames"],
+                       "source_size": orig_size}
         if grid_in == 0 and edit_meta.get("first"):
             render_edit["first"] = copy.deepcopy(edit_meta["first"])
         else:
             work_clip["first"] = None
+        if edit_region is not None:
+            render_edit["region"] = copy.deepcopy(edit_region)
+        if edit_outpaint is not None:
+            render_edit["outpaint"] = copy.deepcopy(edit_outpaint)
         if motion_info:
             render_edit["motion"] = motion_info
         graph = render_graph(work_project, folder, work_clip, take, "final", int(seed), available, patches,
@@ -5392,11 +5799,16 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
         win_in, win_out = _fallback_edit_window(target_in, target_out, edit_in, edit_out)
         render_edit = {"take": orig_source["id"], "in": win_in, "out": win_out,
                        "prompt": edit_meta.get("prompt", ""), "file": orig_source["file"],
-                       "subfolder": orig_source.get("subfolder", ""), "frames": orig_source["frames"]}
+                       "subfolder": orig_source.get("subfolder", ""), "frames": orig_source["frames"],
+                       "source_size": orig_size}
         if win_in == edit_in and edit_meta.get("first"):
             render_edit["first"] = copy.deepcopy(edit_meta["first"])
         else:
             work_clip["first"] = None
+        if edit_region is not None:
+            render_edit["region"] = copy.deepcopy(edit_region)
+        if edit_outpaint is not None:
+            render_edit["outpaint"] = copy.deepcopy(edit_outpaint)
         if motion_info:
             render_edit["motion"] = motion_info
         graph = render_graph(work_project, folder, work_clip, take, "final", int(seed), available, patches,
@@ -5409,6 +5821,18 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
     if edit_out < total:
         outer.append([edit_out, total])
     merged = merge_ranges([*outer, *existing_final_ranges, [target_in, target_out]])
+    if edit_outpaint is not None:
+        op_layout = video_edit.outpaint_pixel_layout(edit_outpaint, orig_size[0], orig_size[1])
+        job_size = [op_layout["out_width"], op_layout["out_height"]]
+    else:
+        job_size = orig_size
+    splice_info = {"file": composite_source["file"], "subfolder": composite_source.get("subfolder", ""),
+                   "frames": total, "in": target_in, "out": target_out, "trim_start": trim_start, "is_edit": True}
+    if edit_region is not None:
+        splice_info["region"] = copy.deepcopy(edit_region)
+    if edit_outpaint is not None:
+        splice_info["outpaint"] = copy.deepcopy(edit_outpaint)
+        splice_info["src_size"] = orig_size
     job = {"clip": clip_id, "take": take, "quality": "final", "seed": int(seed),
            "saved": {k: copy.deepcopy(clip.get(k)) for k in SAVED_FIELDS},
            "models": dict(render_models(graph), profile=render_profile(work_project, available, work_clip, "final")[0],
@@ -5419,10 +5843,9 @@ def _plan_edit_finish(project, folder, clip, base_draft, composite_source, exist
                                    or graph["11"]["class_type"])),
            "finished": (base_draft or composite_source)["id"],
            "edit": edit_meta,
-           "size": list(take_size(project, orig_source)),
+           "size": job_size,
            "part": {"in": target_in, "out": target_out},
-           "splice": {"file": composite_source["file"], "subfolder": composite_source.get("subfolder", ""),
-                      "frames": total, "in": target_in, "out": target_out, "trim_start": trim_start, "is_edit": True}}
+           "splice": splice_info}
     if "36" in graph:
         job["upscaler"], job["detail"] = SHARP_UPSCALER, SHARP_DETAIL
         job["models"]["video_upscaler"] = graph["31"]["inputs"]["unet_name"]
@@ -5528,6 +5951,7 @@ def plan_render(project, folder, clip_id, quality, seed=None, available=None, de
     motion_audio = None
     if edit is not None:
         source, edit = prompt_edit(clip, edit, available, detect_style=detect_style)
+        edit["source_size"] = list(take_size(project, source))
         clip = {"id": clip_id, "name": clip["name"], "profile": clip.get("profile"), "loras": clip.get("loras"),
                 "action": edit["prompt"], "first": edit.get("first")}
         if edit.get("motion"):
@@ -5640,12 +6064,34 @@ def plan_render(project, folder, clip_id, quality, seed=None, available=None, de
         job["motion_audio"] = motion_audio
     if edit:
         job["edit"] = edit
-        if not ("36" in graph and edit["in"] == 0 and edit["out"] == source["frames"]):
+        if edit.get("outpaint"):
+            op_layout = video_edit.outpaint_pixel_layout(edit["outpaint"], *take_size(project, source))
+            job["size"] = [op_layout["out_width"], op_layout["out_height"]]
+        elif edit.get("region") or not ("36" in graph and edit["in"] == 0 and edit["out"] == source["frames"]):
             job["size"] = list(take_size(project, source))
         job["saved"] = {k: copy.deepcopy(original.get(k)) for k in SAVED_FIELDS}
         if source.get("source"):
             job["source"] = source["source"]
     return job, graph
+
+
+def plan_seed_hunt(project, folder, clip_id, count, available=None, patches=None, detect_style=None, check_cache=None):
+    """Plan a batch of independent drafts for one clip before adding any to the queue."""
+    if type(count) is not int or not 2 <= count <= 8:
+        raise ValueError("Choose 2 to 8 drafts for Seed Hunt.")
+    clip = find_clip(project, clip_id)
+    seeds = {clip.get("seed"), *(take.get("seed") for take in clip.get("takes", []))}
+    plans = []
+    while len(plans) < count:
+        seed = random.randrange(2 ** 31)
+        if seed in seeds:
+            continue
+        seeds.add(seed)
+        job, graph = plan_render(project, folder, clip_id, "draft", seed, available, patches=patches,
+                                 detect_style=detect_style, check_cache=check_cache)
+        job["seed_hunt"] = True
+        plans.append((job, graph))
+    return plans
 
 
 def add_pending(project, job):
@@ -5666,9 +6112,28 @@ def finish_render(project, job_id, file, info):
     if not job:
         return None
     try:
-        find_clip(project, job["clip"])
+        clip = find_clip(project, job["clip"])
     except KeyError:
         return None
+    if job.get("audio_edit"):
+        source_meta = job.get("source_take") or {}
+        source_id = source_meta.get("id") or job["audio_edit"].get("take")
+        source = next((t for t in clip.get("takes", []) if t.get("id") == source_id), None)
+        if source is None:
+            return None
+        if source_meta and (
+            source.get("file"), source.get("subfolder") or "", source.get("frames")
+        ) != (
+            source_meta.get("file"), source_meta.get("subfolder") or "", source_meta.get("frames")
+        ):
+            return None
+        edit_meta = dict(job["audio_edit"], seed=job.get("seed"))
+        new_take = build_audio_edit_take(
+            source, job["take"], file["filename"], file.get("subfolder") or "", info, edit_meta
+        )
+        attach_audio_edit_take(project, job["clip"], source_id, new_take, expected_source=source_meta or None)
+        clip.pop("error", None)
+        return clip
     take = {"id": job["take"], "file": file["filename"], "subfolder": file.get("subfolder") or "",
             "poster": info["poster"], "frames": int(info["frames"]), "quality": job["quality"],
             "seed": job["seed"], "saved": job.get("saved")}
@@ -5682,12 +6147,12 @@ def finish_render(project, job_id, file, info):
     if info.get("strip"):
         take["strip"] = info["strip"]
     if job.get("edit"):
-        take["edit"] = {key: value for key, value in job["edit"].items() if key not in ("file", "subfolder", "frames")}
-        if not job.get("finished"):
-            clip = find_clip(project, job["clip"])
-            clip.setdefault("takes", []).append(take)
-            clip.pop("error", None)
-            return clip
+        take["edit"] = {key: value for key, value in job["edit"].items()
+                        if key not in ("file", "subfolder", "frames", "source_size")}
+    if (job.get("edit") and not job.get("finished")) or (job.get("seed_hunt") and clip.get("takes")):
+        clip.setdefault("takes", []).append(take)
+        clip.pop("error", None)
+        return clip
     return accept_take(project, job["clip"], take)
 
 
@@ -5746,6 +6211,14 @@ def merge_editor_save(base, mine, current):
     merged = merge(base, mine, current)
     if "audio_tracks" in merged:
         merged["audio_tracks"] = clean_audio_tracks(merged["audio_tracks"])
+    if "grade" in merged:
+        cleaned_grade = grading.clean_grade(merged["grade"], strict_lut=False)
+        if cleaned_grade is None:
+            merged.pop("grade", None)
+        else:
+            merged["grade"] = cleaned_grade
+    if "captions" in merged:
+        merged["captions"] = captions.clean_captions(merged["captions"])
     existing = {clip["id"]: clip for clip in current.get("clips", [])}
     for clip in merged.get("clips", []):
         if clip.get("sprite") is not None:
@@ -6066,6 +6539,7 @@ def describe(project):
                "offset": s.get("offset", 0.0), "gain": s.get("gain", 1.0),
                **{key: s[key] for key in ("fade_in", "fade_out", "gain_points") if s.get(key)}}
               for s in sorted(project.get("sounds") or [], key=lambda s: (s.get("lane", 0), s.get("start", 0)))]
+    cap = captions.project_captions(project) if project.get("captions") else None
     return {
         "sounds": sounds,
         "audio_tracks": project.get("audio_tracks") or {},
@@ -6098,6 +6572,8 @@ def describe(project):
         "bins": [{"id": b["id"], "name": b["name"], "clips": sum(1 for c in project.get("clips", []) if c.get("bin") == b["id"])}
                  for b in project.get("bins", [])],
         "clips": clips, "timeline": timeline, "gaps": gaps, "notes": describe_notes(project),
+        **({"captions": {"enabled": cap["enabled"], "burn_in": cap["burn_in"],
+                         "preset": cap["style"]["preset"], "cues": len(cap["cues"])}} if cap else {}),
         "rendering": [{"job": j.get("id"), "clip": j["clip"], "quality": j["quality"]} for j in project.get("pending", [])],
     }
 
@@ -6200,6 +6676,9 @@ def apply_op(project, op, names):
         sound_id = _resolve(op.get("sound"), names, "sound")
         update_sound(project, sound_id, op.get("fields") or {})
         result = {"sound": sound_id}
+    elif kind == "cut_to_lyrics":
+        sound_id = _resolve(op.get("sound"), names, "sound")
+        result = split_at_lyrics(project, sound_id, op.get("lrc"))
     elif kind == "set_audio_track":
         lane = sound_frame(op.get("lane"), SOUND_LANES, "audio track")
         key = str(lane)
@@ -6244,6 +6723,28 @@ def apply_op(project, op, names):
         effect_id = _resolve(op.get("effect"), names, "effect")
         remove_effect(project, effect_id)
         result = {"effect": effect_id}
+    elif kind == "set_captions":
+        captions.set_captions(project, op.get("fields") or {})
+        result = {}
+    elif kind == "add_caption":
+        cue = captions.add_cue(project, op.get("fields") or {})
+        result = {"caption": cue["id"]}
+    elif kind == "update_caption":
+        cue_id = _resolve(op.get("caption"), names, "caption")
+        captions.update_cue(project, cue_id, op.get("fields") or {})
+        result = {"caption": cue_id}
+    elif kind == "remove_caption":
+        cue_id = _resolve(op.get("caption"), names, "caption")
+        captions.remove_cue(project, cue_id)
+        result = {"caption": cue_id}
+    elif kind == "import_captions":
+        cues = captions.parse_srt(op.get("srt") or "", fps=FPS, offset_frames=int(op.get("offset") or 0))
+        cap = captions.ensure_captions(project)
+        if op.get("mode") == "merge":
+            cap["cues"] = captions.clean_captions({**cap, "cues": cap["cues"] + cues})["cues"]
+        else:
+            cap["cues"] = cues
+        result = {"count": len(cues)}
     else:
         raise ValueError("unknown op %s" % kind)
     if op.get("as"):
@@ -6252,14 +6753,15 @@ def apply_op(project, op, names):
 
 
 def plan_prop_render(project, folder, spec, seed=None, available=None):
-    """Plan a 4+ MP MiniMax-H3-Image render for a static prop, paired state variant, or turnaround plate."""
+    """Plan a 4+ MP MiniMax-H3-Image render for a prop, turnaround plate or character sheet."""
     if not isinstance(spec, dict):
         raise ValueError("prop spec must be an object")
     kind = spec.get("kind", "prop")
-    if kind not in ("prop", "state_variant", "turnaround"):
-        raise ValueError("kind must be prop, state_variant, or turnaround")
+    if kind not in ("prop", "state_variant", "turnaround", *h3image.REFERENCE_SHEETS):
+        raise ValueError("kind must be prop, state_variant, turnaround, character_sheet, environment_sheet, or camera_layout")
     name = slug(spec.get("name") or kind)
-    width, height = h3image.resolve_size(spec.get("size", "square"))
+    sheet = kind in h3image.REFERENCE_SHEETS
+    width, height = h3image.resolve_size(spec.get("size", "landscape" if sheet else "square"))
     seed = random.randint(1, 2**31 - 1) if seed is None else int(seed)
     style_ref = clean_asset(spec.get("style_ref"), "style_ref") if spec.get("style_ref") else None
     base_prop = clean_asset(spec.get("base_prop"), "base_prop") if spec.get("base_prop") else None
@@ -6269,7 +6771,11 @@ def plan_prop_render(project, folder, spec, seed=None, available=None):
     camera = spec.get("camera", "rpg")
     bg_model = None if spec.get("cutout") == "edge" else sprite.matte_model(available)
     prefix = "%s/%s/props/%s" % (ROOT, folder, name)
-    if kind == "turnaround":
+    if sheet:
+        text = h3image.reference_sheet_prompt(kind, spec.get("description"), style=style, has_reference=bool(style_ref))
+        graph = h3image.prop_graph(text, width=width, height=height, seed=seed, filename_prefix=prefix,
+                                   style_ref=style_ref, available=available)
+    elif kind == "turnaround":
         if not style_ref:
             raise ValueError("turnaround needs style_ref (the front reference plate)")
         graph = h3image.turnaround_graph(
@@ -6307,7 +6813,7 @@ def plan_prop_render(project, folder, spec, seed=None, available=None):
     job = {
         "kind": kind, "name": name, "seed": seed, "native_size": [width, height],
         "output_size": output_size, "pivot": pivot, "prefix": prefix,
-        "cutout": "foreground model" if bg_model else "background key",
+        "cutout": "none" if sheet else "foreground model" if bg_model else "background key",
     }
     return job, graph
 

@@ -41,7 +41,13 @@ except the two uploads.
 | `POST /project/{name}/ops` | `{"ops": [...], "revision"?}` | `{"results", "revision", "summary"}` |
 | `GET /project/{name}/wait?timeout=600` | | The summary, plus `timed_out`, once nothing renders. `after=N` waits for a revision past N instead. Timeout is at most 1800 |
 | `POST /project/{name}/render` | `{"clip", "quality", "seed"?}` | `{"job", "revision", "project"}` |
+| `POST /project/{name}/render/seed-hunt` | `{"clip", "count", "client_id"?}` | Queues 2–8 drafts of one generated clip with distinct seeds. Returns `{"jobs", "project", "error"}`. A partial submission includes the jobs that reached the queue and a non-null error. Results appear in Takes and keep the active take if there is one. |
+| `GET /voice-lab` | | Reports whether the OmniVoice and audio-save nodes are installed. |
+| `POST /project/{name}/voice-lab` | `{"mode", "text", "instruct"?, "transcript"?, "reference"?, "cast"?, "client_id"?}` | Queues design from voice traits or cloning from a project audio asset or existing cast voice. Returns `{"job"}`. |
+| `GET /project/{name}/voice-lab/{job}` | | Returns `{"state"}` while queued or running and `{"state":"done","voice":{...}}` when the generated audio asset is ready. |
 | `POST /project/{name}/render` with `edit` | `{"clip", "quality": "draft" or "final", "seed"?, "edit": {"take", "in", "out", "prompt", "first"?}}` | Edit 2–15 seconds of an imported or generated take with Ref2VA. `in` and `out` are source frames at 24 fps, with an exclusive end. Optional `first` is a picture asset from `/asset`. A full-length alternate take keeps the original audio and the picture outside the edit. The existing active take stays selected. |
+| `POST /project/{name}/render` with `edit.region` or `edit.outpaint` | Add `region: {"x", "y", "w", "h", "feather"?, "crop_repaint"?}` or `outpaint: {"left", "right", "top", "bottom", "feather"?}` to `edit`. | A region uses normalized source coordinates. Outpaint margins are fractions of the source width or height. Feather is in pixels. |
+| `POST /project/{name}/audio-edit` | `{"clip", "take", "mode": "replace", "mute" or "regenerate", "in"?, "out"?, "audio"?, "prompt"?}` | Creates a full-length alternate with the source picture. Use source frames at 24 fps with an exclusive end. Replace uses an uploaded audio asset. Regenerate queues H3 audio generation from a prompt over a 2–15 second range. |
 | `POST /project/{name}/render` with `edit.motion` | `{"clip", "quality": "draft" or "final", "seed"?, "edit": {"take", "in", "out", "prompt"?, "motion": {"character", "mode"?, "style"?, "strength"?, "swap_lora"?, "isolate"?, "plate"?, "expand_px"?, "sharp"?}}}` | Backwards-compatible alternate-take motion transfer over 2–30 seconds (`48–720` frames) of a source take. Clips over 141 frames automatically tile into `124`-frame latent-locked relay windows (`22`-frame overlap). `mode` is `"replace"` (masked SAM 3.1 replacement) or `"choreography"` (RT-DETR + gated SDPose + H3 Fun ControlNet). Full-clip `Sharp` edits preserve the upscaled resolution. Prefer `add_motion_transfer` for a first-class timeline clip. |
 | `POST /project/{name}/cancel` | `{"job"}` or `{"clip"}` | `{"cancelled", ...}` |
 | `POST /project/{name}/import` | multipart `file` with fields, or JSON `{"source": {"folder": "input" or "output", "subfolder"?, "file"}, ...}` | `{"clip", "item", "frames", "revision", "project"}` |
@@ -153,6 +159,7 @@ sound. Upload the file with `POST /project/{name}/asset?sound=1`, which also ret
 |---|---|---|
 | `add_sound` | `asset`: `{"file", "subfolder"}`, `seconds`, optional `fields` | Returns `{"sound"}`. It starts at frame 0 on lane 0 and plays its whole length unless `fields` say otherwise |
 | `update_sound` | `sound`, `fields` | |
+| `cut_to_lyrics` | `sound`, `lrc` | Splits rendered picture clips at source lyric timestamps in an LRC string, accounting for the sound trim and position. Returns `cuts` and the number of cues that could not be split. |
 | `set_audio_track` | `lane`, `fields`: `gain`, `gain_points` | Lane 0 carries picture audio. Lane 1 corresponds to Sound 2, and so on. Gain 1 is unity. Track levels range from 0 to 2. Points use absolute timeline frames and hold their first and last levels outside the keyed span. Send `{"gain":1,"gain_points":[]}` to reset the track. |
 | `remove_sound` | `sound` | The file stays in the project's assets |
 
@@ -678,13 +685,14 @@ The Sprites workspace reads the same project clips and takes as the video editor
 
 Named loops use `sprite.motion="prompt"`, `sprite.animation` for the animation name and the shot's `action` for its motion prompt. The Sprites workspace saves reusable prompts per character in `sprite_workspaces[actor].animations` as `{id: name, prompt}`. Use the saved animation name as the atlas pick's `motion`. Unnamed prompted or guided takes use `custom`.
 
-### Static Props, Paired State Variants & Turnaround Plates (`POST /h3take/api/project/{name}/props`)
+### Props, Turnaround Plates and Image References (`POST /h3take/api/project/{name}/props`)
 
 Queue or dry-run a ≥ 4 MP **P-H3-Image** render (with optional BiRefNet cutout and `H3DefringeMatte` edge defringing) via `POST /h3take/api/project/{name}/props`:
 
-- `kind`: `"prop"` (static 42° game prop), `"state_variant"` (pixel-locked edit of `base_prop`, e.g. `unlit → lit`), or `"turnaround"` (neutral standing character view plate).
+- `kind`: `"prop"` (static 42° game prop), `"state_variant"` (pixel-locked edit of `base_prop`), `"turnaround"` (neutral standing view plate), `"character_sheet"`, `"environment_sheet"`, or `"camera_layout"`.
 - `name`: output slug saved under `h3take_projects/{name}/props/{slug}`.
 - `description`: prop description, state change description, or optional turnaround detail.
+- Reference sheets and camera layouts require a description or a `style_ref` picture. They default to landscape and keep the image background.
 - `size`: `"square"` (`2048×2048`), `"portrait"` (`1664×2496`), `"landscape"` (`2496×1664`), or explicit `[w, h]` multiples of 32 with `w * h >= 4,000,000`.
 - `camera`: `"rpg"` (42° isometric), `"overhead"` (90°), or `"level"`.
 - `style_ref`: `{"file":"...","subfolder":"..."}` (style lock for props/variants; required front plate for `turnaround`).

@@ -9,14 +9,17 @@ import os
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 import uuid
+from contextlib import asynccontextmanager
 
-from aiohttp import web
+from aiohttp import ClientError, web
 
 import folder_paths
 
 from . import archive
+from . import captions
 from . import hold_cache
 from . import fetch
 from . import cuts as cutscore
@@ -26,9 +29,12 @@ from . import scene as scenescore
 from . import detail as finescore
 from . import media
 from . import vosr2
+from . import voice_lab
 from . import looks
 from . import patches as patching
 from . import hybrid
+from . import grading
+from . import video_edit
 from . import project as store
 from .policy import editor_id, group_by_model
 
@@ -2062,7 +2068,7 @@ def _project_pending_lookup():
             if not pid:
                 continue
             clip = clips.get(job.get("clip")) or {}
-            sprite_cfg = (job.get("saved") or {}).get("sprite") or clip.get("sprite")
+            sprite_cfg = None if job.get("audio_edit") else ((job.get("saved") or {}).get("sprite") or clip.get("sprite"))
             kind = "sprite" if sprite_cfg else "clip"
             found[pid] = {
                 "id": pid,
@@ -2073,10 +2079,12 @@ def _project_pending_lookup():
                 "name": clip.get("name") or job.get("clip") or "Clip",
                 "quality": job.get("quality") or "draft",
                 "seed": job.get("seed"),
+                "seed_hunt": bool(job.get("seed_hunt")),
                 "size": job.get("size"),
                 "frames": job.get("frames"),
                 "part": job.get("part"),
                 "edit": bool(job.get("edit")),
+                "audio_edit": bool(job.get("audio_edit")),
                 "upscaler": job.get("upscaler"),
                 "sprite": {
                     "direction": sprite_cfg.get("direction"),
@@ -2088,7 +2096,7 @@ def _project_pending_lookup():
 
 
 def _reconcile_prop_jobs(active_ids):
-    """Move completed or failed H3-Image prop jobs out of PROP_JOBS into QUEUE_HISTORY."""
+    """Move completed or failed auxiliary renders into queue history."""
     from server import PromptServer
 
     if not PROP_JOBS:
@@ -3210,7 +3218,8 @@ async def stop_renders(data, quality=None):
     """Delete this project's selected queued jobs together before interrupting a selected running job."""
     if quality not in (None, "draft", "final"):
         raise ValueError("quality must be draft or final")
-    jobs = [job for job in data.get("pending", []) if quality is None or job.get("quality") == quality]
+    jobs = [job for job in data.get("pending", [])
+            if quality is None or (not job.get("audio_edit") and job.get("quality") == quality)]
     ids = [job["id"] for job in jobs]
     if not ids:
         return []
@@ -3230,10 +3239,12 @@ async def stop_renders(data, quality=None):
 
 
 def find_job(data, body):
+    job_id = body.get("job")
+    clip_id = body.get("clip")
     for job in data.get("pending") or []:
-        if job.get("id") == body.get("job") or (body.get("clip") and job["clip"] == body.get("clip")):
+        if (job_id and job.get("id") == job_id) or (not job_id and clip_id and job["clip"] == clip_id):
             return job
-    raise KeyError("nothing is rendering for %s" % (body.get("job") or body.get("clip")))
+    raise KeyError("nothing is rendering for %s" % (job_id or clip_id))
 
 
 async def render(request):
@@ -3251,6 +3262,41 @@ async def render(request):
             return refused(plain(error), 502)
         commit(folder, data, "render", body.get("client_id"))
     return web.json_response({"job": job, "revision": data["revision"], "project": data})
+
+
+async def seed_hunt(request):
+    folder = store.slug(request.match_info["name"])
+    try:
+        body = await request.json()
+    except ValueError:
+        return refused("Choose a clip and the number of drafts.")
+    if not isinstance(body, dict):
+        return refused("Choose a clip and the number of drafts.")
+    client = body.get("client_id")
+    async with lock(folder):
+        data = read_project(folder)
+        try:
+            plans = store.plan_seed_hunt(data, folder, body.get("clip"), body.get("count"),
+                                         available_models(), installed_patches(),
+                                         detect_style=detect_motion_style, check_cache=check_motion_cache)
+        except (ValueError, KeyError) as error:
+            return refused(plain(error))
+        jobs, problem = [], None
+        try:
+            for job, graph in plans:
+                job["id"] = await queue_prompt(graph, client)
+                store.add_pending(data, job)
+                jobs.append(job)
+        except Refused as error:
+            problem = plain(error)
+        except (ClientError, TimeoutError):
+            problem = "ComfyUI stopped responding while queueing drafts."
+        finally:
+            if jobs:
+                commit(folder, data, "render", client)
+        if not jobs:
+            return refused(problem, 502)
+    return web.json_response({"jobs": jobs, "project": data, "error": problem})
 
 
 async def cancel(request):
@@ -3414,6 +3460,20 @@ async def lay_track(path, track):
             os.remove(temporary)
 
 
+def _split_source_filters(first, last, total):
+    """Split [1:v] cleanly into only the branches needed for prefix, middle composite, and suffix."""
+    names = []
+    if first:
+        names.append("src_pre")
+    names.append("src_mid_in")
+    if last < total:
+        names.append("src_suf")
+    if len(names) == 1:
+        return [], {names[0]: "[1:v]"}
+    labels = "".join(f"[{name}]" for name in names)
+    return [f"[1:v]split={len(names)}{labels}"], {name: f"[{name}]" for name in names}
+
+
 async def assemble_splice(rendered, splice):
     """Replace frames splice['in']..splice['out'] of the base take with the newly finalized slice, keeping its audio."""
     source = output_path(splice.get("subfolder"), splice["file"])
@@ -3426,35 +3486,67 @@ async def assemble_splice(rendered, splice):
         raise web.HTTPInternalServerError(text="the finalized video is shorter than the selected part")
     bw, bh = int(base_info["width"]), int(base_info["height"])
     rw, rh = int(rendered_info["width"]), int(rendered_info["height"])
-    if splice.get("is_edit") and bw * bh >= rw * rh * 0.75:
+    region = splice.get("region")
+    outpaint = splice.get("outpaint")
+    masked = bool(region or outpaint)
+    if masked or (splice.get("is_edit") and bw * bh >= rw * rh * 0.75):
         width, height = bw, bh
     else:
         width, height = rw, rh
     fit = (f"scale={width}:{height}:force_original_aspect_ratio=decrease:"
            f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS")
-    filters, segments = [], []
-    if first:
-        filters.append(f"[1:v]trim=end_frame={first},{fit}[prefix]")
-        segments.append("[prefix]")
-    filters.append(f"[0:v]trim=start_frame={trim_start}:end_frame={trim_start + count},{fit}[part]")
-    segments.append("[part]")
-    if last < total:
-        filters.append(f"[1:v]trim=start_frame={last},{fit}[suffix]")
-        segments.append("[suffix]")
-    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
     target = os.path.splitext(rendered)[0] + "_part.mp4"
     temporary = target + ".tmp.mp4"
+    mask_path = (target + ".mask.png") if masked else None
     try:
-        await run(["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source,
-                   "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
-                   "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                   "-movflags", "+faststart", temporary])
+        args = ["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source]
+        filters, segments = [], []
+        if masked:
+            if region:
+                video_edit.write_alpha_mask_png(mask_path, width, height, region=region)
+            else:
+                sw, sh = (int(v) for v in (splice.get("src_size") or (width, height))[:2])
+                video_edit.write_alpha_mask_png(mask_path, width, height, outpaint=outpaint, src_width=sw, src_height=sh)
+            args.extend(["-loop", "1", "-i", mask_path])
+            split_f, refs = _split_source_filters(first, last, total)
+            filters.extend(split_f)
+            if first:
+                filters.append(f"{refs['src_pre']}trim=end_frame={first},setsar=1,setpts=PTS-STARTPTS[prefix]")
+                segments.append("[prefix]")
+            filters.append(f"{refs['src_mid_in']}trim=start_frame={first}:end_frame={last},setsar=1,setpts=PTS-STARTPTS[src_mid]")
+            filters.append(
+                f"[0:v]trim=start_frame={trim_start}:end_frame={trim_start + count},"
+                f"scale={width}:{height}:flags=bicubic,setsar=1,setpts=PTS-STARTPTS,format=rgba[gen_mid]"
+            )
+            filters.append("[2:v]format=gray[msk]")
+            filters.append("[gen_mid][msk]alphamerge[gen_alpha]")
+            filters.append("[src_mid][gen_alpha]overlay=0:0:shortest=1:format=auto,format=yuv420p[part]")
+            segments.append("[part]")
+            if last < total:
+                filters.append(f"{refs['src_suf']}trim=start_frame={last},setsar=1,setpts=PTS-STARTPTS[suffix]")
+                segments.append("[suffix]")
+        else:
+            if first:
+                filters.append(f"[1:v]trim=end_frame={first},{fit}[prefix]")
+                segments.append("[prefix]")
+            filters.append(f"[0:v]trim=start_frame={trim_start}:end_frame={trim_start + count},{fit}[part]")
+            segments.append("[part]")
+            if last < total:
+                filters.append(f"[1:v]trim=start_frame={last},{fit}[suffix]")
+                segments.append("[suffix]")
+        filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
+        args.extend(["-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
+                     "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                     "-movflags", "+faststart", temporary])
+        await run(args)
         if (await video_info(temporary))["frames"] != total:
             raise web.HTTPInternalServerError(text="the finalized part did not match the take's frame count")
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
+        if mask_path and os.path.exists(mask_path):
+            os.remove(mask_path)
     return target
 
 
@@ -3500,45 +3592,392 @@ async def mux_motion_audio(rendered, motion_audio):
 
 
 async def assemble_prompt_edit(rendered, edit):
-    """Replace exactly the requested source frames, retaining the original audio stream."""
+    """Replace exactly the requested source frames, retaining the original audio stream.
+
+    When edit carries a region mask or canvas outpaint, composites at native source resolution
+    with strict pixel preservation outside the edit mask (or inside the original source box for outpaint).
+    """
     source = output_path(edit["subfolder"], edit["file"])
     first, last, total = edit["in"], edit["out"], edit["frames"]
     original = await video_info(source, count=False)
     rendered_info = await video_info(rendered)
     if rendered_info["frames"] < last - first:
         raise web.HTTPInternalServerError(text="the generated video is shorter than the selected edit range")
-    # Preserve higher rendered resolution (e.g. Sharp RelayVSR) when replacing the entire clip.
-    if first == 0 and last == total and rendered_info["width"] > original["width"]:
-        width, height = rendered_info["width"], rendered_info["height"]
-    else:
-        width, height = original["width"], original["height"]
-    filters, segments = [], []
-    if first:
-        filters.append(f"[1:v]trim=end_frame={first},setsar=1,setpts=PTS-STARTPTS[prefix]")
-        segments.append("[prefix]")
-    filters.append(
-        f"[0:v]trim=end_frame={last - first},scale={width}:{height}:force_original_aspect_ratio=decrease:"
-        f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[edit]"
-    )
-    segments.append("[edit]")
-    if last < total:
-        filters.append(f"[1:v]trim=start_frame={last},setsar=1,setpts=PTS-STARTPTS[suffix]")
-        segments.append("[suffix]")
-    filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
+    region = edit.get("region")
+    outpaint = edit.get("outpaint")
     target = os.path.splitext(rendered)[0] + "_edit.mp4"
     temporary = target + ".tmp.mp4"
+    mask_path = (target + ".mask.png") if (region or outpaint) else None
     try:
-        await run(["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source,
-                   "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
-                   "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
-                   "-movflags", "+faststart", temporary])
+        args = ["ffmpeg", "-y", "-v", "error", "-i", rendered, "-i", source]
+        filters, segments = [], []
+        if region:
+            width, height = int(original["width"]), int(original["height"])
+            video_edit.write_alpha_mask_png(mask_path, width, height, region=region)
+            args.extend(["-loop", "1", "-i", mask_path])
+            split_f, refs = _split_source_filters(first, last, total)
+            filters.extend(split_f)
+            if first:
+                filters.append(f"{refs['src_pre']}trim=end_frame={first},setsar=1,setpts=PTS-STARTPTS[prefix]")
+                segments.append("[prefix]")
+            filters.append(f"{refs['src_mid_in']}trim=start_frame={first}:end_frame={last},setsar=1,setpts=PTS-STARTPTS[src_mid]")
+            filters.append(
+                f"[0:v]trim=end_frame={last - first},scale={width}:{height}:flags=bicubic,"
+                f"setsar=1,setpts=PTS-STARTPTS,format=rgba[gen_mid]"
+            )
+            filters.append("[2:v]format=gray[msk]")
+            filters.append("[gen_mid][msk]alphamerge[gen_alpha]")
+            filters.append("[src_mid][gen_alpha]overlay=0:0:shortest=1:format=auto,format=yuv420p[edit]")
+            segments.append("[edit]")
+            if last < total:
+                filters.append(f"{refs['src_suf']}trim=start_frame={last},setsar=1,setpts=PTS-STARTPTS[suffix]")
+                segments.append("[suffix]")
+        elif outpaint:
+            sw, sh = int(original["width"]), int(original["height"])
+            layout = video_edit.outpaint_pixel_layout(outpaint, sw, sh)
+            out_w, out_h = layout["out_width"], layout["out_height"]
+            pad_l, pad_t = layout["pad_left"], layout["pad_top"]
+            video_edit.write_alpha_mask_png(mask_path, out_w, out_h, outpaint=outpaint, src_width=sw, src_height=sh)
+            args.extend(["-loop", "1", "-i", mask_path])
+            split_f, refs = _split_source_filters(first, last, total)
+            filters.extend(split_f)
+            pad_src = f"pad={out_w}:{out_h}:{pad_l}:{pad_t}:black,setsar=1,setpts=PTS-STARTPTS"
+            if first:
+                filters.append(f"{refs['src_pre']}trim=end_frame={first},{pad_src}[prefix]")
+                segments.append("[prefix]")
+            filters.append(f"{refs['src_mid_in']}trim=start_frame={first}:end_frame={last},{pad_src}[src_mid]")
+            filters.append(
+                f"[0:v]trim=end_frame={last - first},scale={out_w}:{out_h}:flags=bicubic,"
+                f"setsar=1,setpts=PTS-STARTPTS,format=rgba[gen_mid]"
+            )
+            filters.append("[2:v]format=gray[msk]")
+            filters.append("[gen_mid][msk]alphamerge[gen_alpha]")
+            filters.append("[src_mid][gen_alpha]overlay=0:0:shortest=1:format=auto,format=yuv420p[edit]")
+            segments.append("[edit]")
+            if last < total:
+                filters.append(f"{refs['src_suf']}trim=start_frame={last},{pad_src}[suffix]")
+                segments.append("[suffix]")
+        else:
+            # Preserve higher rendered resolution (e.g. Sharp RelayVSR) when replacing the entire clip.
+            if first == 0 and last == total and rendered_info["width"] > original["width"]:
+                width, height = rendered_info["width"], rendered_info["height"]
+            else:
+                width, height = original["width"], original["height"]
+            if first:
+                filters.append(f"[1:v]trim=end_frame={first},setsar=1,setpts=PTS-STARTPTS[prefix]")
+                segments.append("[prefix]")
+            filters.append(
+                f"[0:v]trim=end_frame={last - first},scale={width}:{height}:force_original_aspect_ratio=decrease:"
+                f"force_divisible_by=2,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,setpts=PTS-STARTPTS[edit]"
+            )
+            segments.append("[edit]")
+            if last < total:
+                filters.append(f"[1:v]trim=start_frame={last},setsar=1,setpts=PTS-STARTPTS[suffix]")
+                segments.append("[suffix]")
+        filters.append("".join(segments) + f"concat=n={len(segments)}:v=1:a=0,setpts=N/({store.FPS}*TB)[picture]")
+        args.extend(["-filter_complex", ";".join(filters), "-map", "[picture]", "-map", "1:a:0?",
+                     "-c:v", "libx264", "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "copy",
+                     "-movflags", "+faststart", temporary])
+        await run(args)
         if (await video_info(temporary))["frames"] != total:
             raise web.HTTPInternalServerError(text="the edit did not match the source frame count")
         os.replace(temporary, target)
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
+        if mask_path and os.path.exists(mask_path):
+            os.remove(mask_path)
     return target
+
+
+AUDIO_EDIT_RATE = 48000
+
+
+def _project_audio_asset_path(folder, asset):
+    """Confine a replacement audio asset to this project's assets folder and allowed sound extensions."""
+    clean = store.clean_asset(asset, "the replacement audio")
+    if not clean:
+        raise ValueError("upload replacement audio to replace this range")
+    filename = clean["file"]
+    if "/" in filename or "\\" in filename or filename in (".", ".."):
+        raise ValueError("the replacement audio filename is invalid")
+    if os.path.splitext(filename)[1].lower() not in SOUNDS:
+        raise ValueError("use a WAV, MP3, FLAC, M4A, OGG, OPUS or AAC audio file")
+    try:
+        path = output_path(clean.get("subfolder"), filename)
+    except web.HTTPBadRequest as error:
+        raise ValueError(error.text) from error
+    assets_dir = os.path.realpath(project_assets_folder(folder)[0])
+    if not path.startswith(assets_dir + os.sep) or not os.path.isfile(path):
+        raise ValueError("the replacement audio must be an uploaded asset in this project")
+    return path
+
+
+def _cleanup_take_files(target_path):
+    """Remove a newly generated take video and any sidecar files on failure or conflict."""
+    if not target_path:
+        return
+    base = os.path.splitext(target_path)[0]
+    candidates = (
+        target_path,
+        target_path + ".tmp.mp4",
+        base + ".jpg",
+        base + ".strip.jpg",
+        base + ".peaks.json",
+        base + ".spectrogram.png",
+    )
+    for path in candidates:
+        try:
+            if os.path.exists(path):
+                os.remove(path)
+        except OSError:
+            pass
+
+
+async def assemble_audio_edit(source_path, target_path, edit, audio_path=None):
+    """Replace or mute audio over [edit['in'], edit['out']) while copying video frames bit-for-bit."""
+    first, last, total = int(edit["in"]), int(edit["out"]), int(edit["frames"])
+    mode = edit["mode"]
+    source_info = await video_info(source_path)
+    if source_info["frames"] != total:
+        raise ValueError("the source take on disk does not match its recorded frame count")
+    try:
+        source_has_sound = await asyncio.to_thread(media.has_sound, source_path)
+    except Exception as error:
+        raise ValueError("could not read %s: %s" % (os.path.basename(source_path), error)) from error
+    if mode == "replace":
+        if not audio_path or not os.path.isfile(audio_path):
+            raise ValueError("the replacement audio file is missing")
+        try:
+            replacement_has_sound = await asyncio.to_thread(media.has_sound, audio_path)
+        except Exception as error:
+            raise ValueError("could not read the uploaded audio file: %s" % error) from error
+        if not replacement_has_sound:
+            raise ValueError("the uploaded audio file has no readable audio track")
+
+    total_samples = total * AUDIO_EDIT_RATE // store.FPS
+    first_samples = first * AUDIO_EDIT_RATE // store.FPS
+    last_samples = last * AUDIO_EDIT_RATE // store.FPS
+    edit_samples = last_samples - first_samples
+    norm = "aresample=%d,aformat=sample_rates=%d:channel_layouts=stereo" % (AUDIO_EDIT_RATE, AUDIO_EDIT_RATE)
+    null_src = "anullsrc=r=%d:cl=stereo" % AUDIO_EDIT_RATE
+
+    args = ["ffmpeg", "-y", "-v", "error", "-i", source_path]
+    filters = []
+    full_clip = (first == 0 and last == total)
+
+    if full_clip or (mode == "mute" and not source_has_sound):
+        if mode == "mute":
+            args.extend(["-f", "lavfi", "-i", null_src])
+            filters.append("[1:a]atrim=end_sample=%d,asetpts=PTS-STARTPTS[audio]" % total_samples)
+        else:
+            args.extend(["-i", audio_path])
+            filters.append(
+                "[1:a:0]%s,apad=whole_len=%d,atrim=end_sample=%d,asetpts=PTS-STARTPTS[audio]"
+                % (norm, total_samples, total_samples)
+            )
+    else:
+        if mode == "replace":
+            args.extend(["-i", audio_path])
+            if not source_has_sound:
+                args.extend(["-f", "lavfi", "-i", null_src])
+        else:
+            args.extend(["-f", "lavfi", "-i", null_src])
+
+        if source_has_sound:
+            base = "[0:a:0]%s,apad=whole_len=%d,atrim=end_sample=%d,asetpts=PTS-STARTPTS" % (
+                norm, total_samples, total_samples
+            )
+            if first > 0 and last < total:
+                filters.append("%s,asplit=2[base_pre][base_suf]" % base)
+                filters.append("[base_pre]atrim=start_sample=0:end_sample=%d,asetpts=PTS-STARTPTS[pre]" % first_samples)
+                filters.append("[base_suf]atrim=start_sample=%d:end_sample=%d,asetpts=PTS-STARTPTS[suf]" % (last_samples, total_samples))
+            elif first > 0:
+                filters.append("%s,atrim=start_sample=0:end_sample=%d,asetpts=PTS-STARTPTS[pre]" % (base, first_samples))
+            else:
+                filters.append("%s,atrim=start_sample=%d:end_sample=%d,asetpts=PTS-STARTPTS[suf]" % (base, last_samples, total_samples))
+        else:
+            # Source has no audio stream and mode == "replace"; input 2 is anullsrc.
+            if first > 0 and last < total:
+                filters.append("[2:a]asplit=2[npre][nsuf]")
+                filters.append("[npre]atrim=end_sample=%d,asetpts=PTS-STARTPTS[pre]" % first_samples)
+                filters.append("[nsuf]atrim=end_sample=%d,asetpts=PTS-STARTPTS[suf]" % (total_samples - last_samples))
+            elif first > 0:
+                filters.append("[2:a]atrim=end_sample=%d,asetpts=PTS-STARTPTS[pre]" % first_samples)
+            else:
+                filters.append("[2:a]atrim=end_sample=%d,asetpts=PTS-STARTPTS[suf]" % (total_samples - last_samples))
+
+        if mode == "mute":
+            filters.append("[1:a]atrim=end_sample=%d,asetpts=PTS-STARTPTS[mid]" % edit_samples)
+        else:
+            filters.append(
+                "[1:a:0]%s,apad=whole_len=%d,atrim=end_sample=%d,asetpts=PTS-STARTPTS[mid]"
+                % (norm, edit_samples, edit_samples)
+            )
+
+        segments = (["[pre]"] if first > 0 else []) + ["[mid]"] + (["[suf]"] if last < total else [])
+        filters.append("%sconcat=n=%d:v=0:a=1,asetpts=PTS-STARTPTS[audio]" % ("".join(segments), len(segments)))
+
+    temporary = target_path + ".tmp.mp4"
+    args.extend([
+        "-filter_complex", ";".join(filters),
+        "-map", "0:v:0", "-map", "[audio]",
+        "-c:v", "copy",
+        "-c:a", "aac", "-b:a", "192k", "-ar", str(AUDIO_EDIT_RATE), "-ac", "2",
+        "-movflags", "+faststart",
+        temporary,
+    ])
+    try:
+        os.makedirs(os.path.dirname(target_path), exist_ok=True)
+        await run(args)
+        if (await video_info(temporary))["frames"] != total:
+            raise web.HTTPInternalServerError(text="the audio edit did not match the source frame count")
+        os.replace(temporary, target_path)
+    finally:
+        if os.path.exists(temporary):
+            os.remove(temporary)
+    return target_path
+
+
+async def assemble_audio_regenerate(rendered, audio_edit):
+    """Treat a generated movie as replacement audio for [in, out), keeping original picture frames and outer audio."""
+    source = output_path(audio_edit.get("subfolder"), audio_edit["file"])
+    if not os.path.isfile(source):
+        raise web.HTTPInternalServerError(text="the source take video is missing")
+    target = os.path.splitext(rendered)[0] + "_audio.mp4"
+    replace_spec = dict(audio_edit, mode="replace")
+    try:
+        await assemble_audio_edit(source, target, replace_spec, audio_path=rendered)
+    except ValueError as error:
+        raise web.HTTPInternalServerError(text=plain(error)) from error
+    if rendered != target:
+        try:
+            os.remove(rendered)
+        except OSError:
+            pass
+    return target
+
+
+async def audio_edit(request):
+    """Non-destructive audio replace, mute, or H3 prompt regeneration over a source take range."""
+    try:
+        folder = store.slug(request.match_info["name"])
+    except ValueError as error:
+        return refused(plain(error))
+    try:
+        body = await request.json()
+    except Exception:
+        return refused("send a JSON body with clip, take, mode, and optional in/out frames")
+    if not isinstance(body, dict):
+        return refused("send a JSON object for audio edit")
+
+    if body.get("mode") == "regenerate":
+        client = body.get("client") or body.get("client_id")
+        async with lock(folder):
+            data = read_project(folder)
+            try:
+                job, graph = store.plan_audio_regenerate(
+                    data, folder, body.get("clip"), body,
+                    seed=body.get("seed"),
+                    available=available_models(),
+                    patches=installed_patches(),
+                )
+                source_meta = job["source_take"]
+                try:
+                    source_file = output_path(source_meta.get("subfolder"), source_meta["file"])
+                except web.HTTPBadRequest as error:
+                    raise ValueError(error.text) from error
+                if not os.path.isfile(source_file):
+                    raise ValueError("the source take video file is missing")
+            except (ValueError, KeyError) as error:
+                return refused(plain(error))
+            try:
+                job["id"] = await queue_prompt(graph, client)
+            except Refused as error:
+                return refused(plain(error), 502)
+            store.add_pending(data, job)
+            previous_revision = data.get("revision", 0)
+            commit(folder, data, "render", client)
+        return web.json_response({
+            "clip": job["clip"],
+            "job": job,
+            "previous_revision": previous_revision,
+            "revision": data["revision"],
+            "project": data,
+        })
+
+    audio_path = None
+    async with lock(folder):
+        data = read_project(folder)
+        try:
+            clip = store.find_clip(data, body.get("clip"))
+            source, edit = store.clean_audio_edit(clip, body)
+            try:
+                source_file = output_path(source.get("subfolder"), source["file"])
+            except web.HTTPBadRequest as error:
+                raise ValueError(error.text) from error
+            if not os.path.isfile(source_file):
+                raise ValueError("the source take video file is missing")
+            if edit["mode"] == "replace":
+                audio_path = _project_audio_asset_path(folder, edit["audio"])
+        except (ValueError, KeyError) as error:
+            return refused(plain(error))
+        expected_source = {
+            "id": source["id"],
+            "file": source["file"],
+            "subfolder": source.get("subfolder") or "",
+            "frames": source["frames"],
+        }
+        clip_id = clip["id"]
+        take_id = store.new_id("t")
+        subfolder = "%s/%s/clips" % (store.ROOT, folder)
+        target = os.path.join(root(), folder, "clips", "%s_%s.mp4" % (clip_id, take_id))
+
+    try:
+        await assemble_audio_edit(source_file, target, edit, audio_path=audio_path)
+        info = await probe_file(target)
+    except ValueError as error:
+        _cleanup_take_files(target)
+        return refused(plain(error))
+    except BaseException:
+        _cleanup_take_files(target)
+        raise
+
+    try:
+        async with lock(folder):
+            data = read_project(folder)
+            try:
+                latest_clip = store.find_clip(data, clip_id)
+            except KeyError:
+                _cleanup_take_files(target)
+                return refused("the clip was removed while editing audio", 409)
+            latest_source = next((t for t in latest_clip.get("takes", []) if t.get("id") == expected_source["id"]), None)
+            if latest_source is None:
+                _cleanup_take_files(target)
+                return refused("the source take was removed while editing audio", 409)
+            if (latest_source.get("file"), latest_source.get("subfolder") or "", latest_source.get("frames")) != (
+                expected_source["file"], expected_source["subfolder"], expected_source["frames"]
+            ):
+                _cleanup_take_files(target)
+                return refused("the source take changed while editing audio", 409)
+            if edit["mode"] == "replace" and (not audio_path or not os.path.isfile(audio_path)):
+                _cleanup_take_files(target)
+                return refused("the replacement audio file is no longer available", 409)
+            new_take = store.build_audio_edit_take(latest_source, take_id, os.path.basename(target), subfolder, info, edit)
+            store.attach_audio_edit_take(data, clip_id, expected_source["id"], new_take, expected_source=expected_source)
+            previous_revision = data.get("revision", 0)
+            commit(folder, data, "audio_edit", body.get("client"))
+    except BaseException:
+        _cleanup_take_files(target)
+        raise
+
+    return web.json_response({
+        "clip": clip_id,
+        "take": new_take,
+        "previous_revision": previous_revision,
+        "revision": data["revision"],
+        "project": data,
+    })
 
 
 def saved_file(entry):
@@ -3607,7 +4046,7 @@ async def watch_once():
             entry = queue.get_history(prompt_id=job["id"]).get(job["id"])
             file = saved_file(entry)
             sheets = ((entry or {}).get("outputs") or {}).get("211", {}).get("sprite")
-            expects_sheet = not job.get("edit") and (job.get("saved") or {}).get("sprite") is not None
+            expects_sheet = not job.get("edit") and not job.get("audio_edit") and (job.get("saved") or {}).get("sprite") is not None
             if not file or (expects_sheet and not sheets):
                 finished.append((job, None, None, failure(entry)))
                 continue
@@ -3616,12 +4055,15 @@ async def watch_once():
                 if job.get("splice"):
                     path = await assemble_splice(path, job["splice"])
                     file = dict(file, filename=os.path.basename(path))
+                elif job.get("audio_edit"):
+                    path = await assemble_audio_regenerate(path, job["audio_edit"])
+                    file = dict(file, filename=os.path.basename(path))
                 elif job.get("edit"):
                     path = await assemble_prompt_edit(path, job["edit"])
                     file = dict(file, filename=os.path.basename(path))
                 elif job.get("motion_audio"):
                     path = await mux_motion_audio(path, job["motion_audio"])
-                if job.get("track") and not job.get("splice"):
+                if job.get("track") and not job.get("splice") and not job.get("audio_edit"):
                     await lay_track(path, job["track"])
                 info = await probe_file(path)
                 if sheets:
@@ -3637,37 +4079,34 @@ async def watch_once():
             project_name = data.get("name") or folder
             for job, file, info, message in finished:
                 clip = clips_by_id.get(job.get("clip")) or {}
-                sprite_cfg = (job.get("saved") or {}).get("sprite") or clip.get("sprite")
+                sprite_cfg = None if job.get("audio_edit") else ((job.get("saved") or {}).get("sprite") or clip.get("sprite"))
                 if file:
-                    store.finish_render(data, job["id"], file, info)
-                    _record_queue_history({
-                        "id": job["id"],
-                        "kind": "sprite" if sprite_cfg else "clip",
-                        "folder": folder,
-                        "project": project_name,
-                        "clip": job.get("clip"),
-                        "name": clip.get("name") or job.get("clip") or "Clip",
-                        "quality": job.get("quality") or "draft",
-                        "size": job.get("size"),
-                        "frames": (info or {}).get("frames") or job.get("frames"),
-                        "state": "done",
-                        "error": None,
-                    })
+                    attached = store.finish_render(data, job["id"], file, info)
+                    if job.get("audio_edit") and attached is None:
+                        try:
+                            _cleanup_take_files(output_path(file.get("subfolder"), file["filename"]))
+                        except web.HTTPException:
+                            pass
+                        info = None
+                        message = "The source take was removed or changed while regenerating audio."
                 else:
                     store.fail_render(data, job["id"], message)
-                    _record_queue_history({
-                        "id": job["id"],
-                        "kind": "sprite" if sprite_cfg else "clip",
-                        "folder": folder,
-                        "project": project_name,
-                        "clip": job.get("clip"),
-                        "name": clip.get("name") or job.get("clip") or "Clip",
-                        "quality": job.get("quality") or "draft",
-                        "size": job.get("size"),
-                        "frames": job.get("frames"),
-                        "state": "failed",
-                        "error": message,
-                    })
+                _record_queue_history({
+                    "id": job["id"],
+                    "kind": "sprite" if sprite_cfg else "clip",
+                    "folder": folder,
+                    "project": project_name,
+                    "clip": job.get("clip"),
+                    "name": clip.get("name") or job.get("clip") or "Clip",
+                    "quality": job.get("quality") or "draft",
+                    "seed": job.get("seed"),
+                    "seed_hunt": bool(job.get("seed_hunt")),
+                    "audio_edit": bool(job.get("audio_edit")),
+                    "size": job.get("size"),
+                    "frames": (info or {}).get("frames") or job.get("frames"),
+                    "state": "failed" if message else "done",
+                    "error": message,
+                })
             commit(folder, data, "render")
 
 
@@ -3702,7 +4141,7 @@ def asset_target(name, extension):
 
 
 PICTURES = store.PICTURES
-SOUNDS = (".wav", ".mp3", ".flac", ".m4a", ".ogg", ".opus", ".aac")
+SOUNDS = store.SOUNDS
 VIDEOS = (".mp4", ".mov", ".webm", ".mkv", ".m4v", ".avi")
 LONGEST_IMPORT = 900.0
 LONGEST_VOICE = 30.0
@@ -3744,6 +4183,90 @@ async def grab_sound(request):
     if not os.path.exists(target) or os.path.getsize(target) < 1000:
         return refused("that part of the clip has no sound")
     return web.json_response(asset)
+
+
+async def voice_lab_status(request):
+    from nodes import NODE_CLASS_MAPPINGS
+
+    missing = [name for name in voice_lab.REQUIRED_NODES if name not in NODE_CLASS_MAPPINGS]
+    return web.json_response({"available": not missing, "missing": missing})
+
+
+async def start_voice_lab(request):
+    from nodes import NODE_CLASS_MAPPINGS
+
+    folder = store.slug(request.match_info["name"])
+    data = read_project(folder)
+    if any(name not in NODE_CLASS_MAPPINGS for name in voice_lab.REQUIRED_NODES):
+        return refused("Install ComfyUI OmniVoice and its model files to use Voice Lab.", 409)
+    try:
+        body = await request.json()
+    except ValueError:
+        return refused("Choose a Voice Lab mode and enter text to speak.")
+    if not isinstance(body, dict):
+        return refused("Choose a Voice Lab mode and enter text to speak.")
+    output = "%s/%s/assets" % (store.ROOT, folder)
+    prefix = output + "/voice_" + uuid.uuid4().hex[:12]
+    try:
+        reference = None
+        if body.get("mode") == "clone":
+            if body.get("cast"):
+                asset = store.find_cast(data, body["cast"]).get("voice")
+            else:
+                asset = store.clean_asset(body.get("reference"), "reference audio")
+                if asset and asset["subfolder"] != output:
+                    raise ValueError("Upload the reference audio to this project.")
+            if asset:
+                filename = asset["file"]
+                if os.path.basename(filename) != filename or os.path.splitext(filename)[1].lower() not in SOUNDS:
+                    raise ValueError("Choose an audio file for the reference.")
+                path = output_path(asset.get("subfolder"), filename)
+                if not os.path.isfile(path):
+                    raise ValueError("The reference audio file is missing.")
+                subfolder = asset.get("subfolder") or ""
+                reference = "%s/%s" % (subfolder, filename) if subfolder else filename
+        graph = voice_lab.graph(body, prefix, int(uuid.uuid4().hex[:8], 16), reference)
+    except (ValueError, KeyError) as error:
+        return refused(plain(error))
+    try:
+        job_id = await queue_prompt(graph, body.get("client_id"))
+    except Refused as error:
+        return refused(plain(error), 502)
+    PROP_JOBS[job_id] = {"id": job_id, "kind": "voice", "folder": folder, "project": data.get("name") or folder,
+                         "name": "Voice design" if body["mode"] == "design" else "Voice clone",
+                         "voice_prefix": prefix.rsplit("/", 1)[-1]}
+    return web.json_response({"job": job_id})
+
+
+async def voice_lab_result(request):
+    from server import PromptServer
+
+    folder = store.slug(request.match_info["name"])
+    job = request.match_info["job"]
+    found = PROP_JOBS.get(job) or next((row for row in QUEUE_HISTORY if row["id"] == job), None)
+    if not found or found.get("kind") != "voice" or found.get("folder") != folder:
+        return refused("Voice Lab job was not found in this project.", 404)
+    if found.get("state") == "cancelled":
+        return refused("Voice generation was cancelled.", 409)
+    queue = PromptServer.instance.prompt_queue
+    entry = queue.get_history(prompt_id=job).get(job)
+    if not entry:
+        running, waiting = comfy_queue()
+        if job not in running and job not in waiting:
+            return refused("ComfyUI lost this voice generation job.", 502)
+        return web.json_response({"state": "generating" if job in running else "queued"})
+    results = ((entry.get("outputs") or {}).get(voice_lab.SAVE_ID) or {}).get("audio") or []
+    expected = "%s/%s/assets" % (store.ROOT, folder)
+    for result in results:
+        file = result.get("filename") or ""
+        subfolder = (result.get("subfolder") or "").replace("\\", "/")
+        if (result.get("type") == "output" and subfolder == expected
+                and file.startswith(found["voice_prefix"] + "_") and os.path.basename(file) == file
+                and os.path.isfile(output_path(expected, file))):
+            return web.json_response({"state": "done", "voice": {"file": file, "subfolder": expected}})
+    if not results and (entry.get("status") or {}).get("status_str") == "error":
+        return refused(failure(entry), 502)
+    return refused("The voice job finished without a readable audio file.", 502)
 
 
 def source_path(where, subfolder, filename):
@@ -3909,6 +4432,22 @@ async def grab(request):
     return web.json_response(asset)
 
 
+@asynccontextmanager
+async def _cut_caption_overlay(data, folder, scale, span, burn_in=None, plan=None):
+    if not data.get("captions"):
+        yield None
+        return
+    if plan is None:
+        plan = store.export_plan(data, scale, span=span)
+    window = store.export_window(data, span) if span is not None else None
+    with tempfile.TemporaryDirectory(prefix=".captions_", dir=folder) as work_dir:
+        overlay = await asyncio.to_thread(
+            captions.prepare_export_overlay, data["captions"], plan["frames"], plan["width"], plan["height"],
+            work_dir, fps=store.FPS, span=window, font_resolver=output_path, burn_in=burn_in,
+        )
+        yield overlay
+
+
 async def export(request):
     """Join the timeline into one video. With "plan" in the body, only say what the export would hold."""
     name = store.slug(request.match_info["name"])
@@ -3959,12 +4498,14 @@ async def export(request):
         if os.path.exists(found):
             effect_paths[effect["id"]] = found
     try:
-        args = store.export_command(data, paths, temporary, scale=scale, quality=quality, sound_paths=sound_paths,
-                                    effect_paths=effect_paths, span=body.get("range"))
-    except ValueError as error:
-        raise web.HTTPBadRequest(text=str(error))
-    try:
-        await run(args)
+        lut_path = grading.resolve_lut_path(data.get("grade"), output_path)
+        span = body.get("range")
+        async with _cut_caption_overlay(data, folder, scale, span, body.get("captions"), plan) as overlay:
+            args = store.export_command(
+                data, paths, temporary, scale=scale, quality=quality, sound_paths=sound_paths,
+                effect_paths=effect_paths, span=span, lut_path=lut_path, caption_overlay=overlay,
+            )
+            await run(args)
         async with lock(name):
             number = 1
             target = os.path.join(folder, "%s_%03d.mp4" % (stem, number))
@@ -3972,6 +4513,8 @@ async def export(request):
                 number += 1
                 target = os.path.join(folder, "%s_%03d.mp4" % (stem, number))
             os.replace(temporary, target)
+    except ValueError as error:
+        raise web.HTTPBadRequest(text=str(error))
     finally:
         if os.path.exists(temporary):
             os.remove(temporary)
@@ -4560,6 +5103,648 @@ async def check_hybrid(request):
     })
 
 
+def _collect_export_media(data):
+    """Collect active take, sound, and VFX file paths for timeline export or rendered grading preview."""
+    paths = {}
+    for clip in data.get("clips", []):
+        take = store.active_take(clip)
+        if not take:
+            continue
+        try:
+            found = output_path(take.get("subfolder"), take["file"])
+        except web.HTTPException:
+            continue
+        if os.path.exists(found):
+            paths[clip["id"]] = found
+    sound_paths = {}
+    for sound in data.get("sounds") or []:
+        try:
+            found = output_path(sound.get("subfolder"), sound["file"])
+        except web.HTTPException:
+            continue
+        if os.path.exists(found):
+            sound_paths[sound["id"]] = found
+    effect_paths = {}
+    for effect in data.get("effects") or []:
+        take = store.active_take(effect)
+        if not take:
+            continue
+        try:
+            found = output_path(take.get("subfolder"), take["file"])
+        except web.HTTPException:
+            continue
+        if os.path.exists(found):
+            effect_paths[effect["id"]] = found
+    return paths, sound_paths, effect_paths
+
+
+async def upload_grade_lut(request):
+    """Validate and save a .cube LUT inside the project's luts/ folder and attach it to project.grade."""
+    try:
+        folder = store.slug(request.match_info["name"])
+    except ValueError as error:
+        return refused(plain(error))
+    if not os.path.exists(project_file(folder)):
+        return refused("no project called %s" % folder, 404)
+    try:
+        reader = await request.multipart()
+    except (ValueError, AssertionError) as error:
+        return refused("upload a .cube file as multipart form data")
+
+    filename = ""
+    raw = bytearray()
+    found_file = False
+    activate = True
+    while True:
+        part = await reader.next()
+        if part is None:
+            break
+        if part.name == "activate" and not part.filename:
+            val = (await part.text()).strip().lower()
+            activate = val not in ("0", "false", "no")
+            continue
+        if part.filename:
+            if found_file:
+                return refused("upload one .cube LUT file at a time")
+            found_file = True
+            filename = part.filename
+            if os.path.splitext(filename)[1].lower() != ".cube":
+                return refused("choose a .cube LUT file")
+            while True:
+                chunk = await part.read_chunk(65536)
+                if not chunk:
+                    break
+                raw.extend(chunk)
+                if len(raw) > grading.MAX_LUT_BYTES:
+                    return refused("the .cube file is larger than %d MB" % (grading.MAX_LUT_BYTES // (1024 * 1024)), 413)
+
+    if not found_file:
+        return refused("choose a .cube LUT file to upload")
+    try:
+        parsed = grading.parse_cube_lut(bytes(raw))
+    except ValueError as error:
+        return refused(plain(error))
+
+    client = request.query.get("client")
+    entry = grading.make_lut_entry(store.ROOT, folder, filename, parsed)
+    luts_dir = os.path.join(root(), folder, "luts")
+    os.makedirs(luts_dir, exist_ok=True)
+    target = os.path.join(luts_dir, entry["file"])
+    temporary = target + "." + uuid.uuid4().hex + ".tmp"
+    try:
+        async with lock(folder):
+            data = read_project(folder)
+            current_grade = grading.clean_grade(data.get("grade"), strict_lut=False) or grading.default_grade()
+            if len(current_grade["luts"]) >= grading.MAX_LUTS:
+                return refused("a project holds up to %d LUTs; remove one before uploading another" % grading.MAX_LUTS)
+            with open(temporary, "wb") as handle:
+                handle.write(raw)
+            os.replace(temporary, target)
+            current_grade["luts"].append(entry)
+            if activate:
+                current_grade["lut_id"] = entry["id"]
+                current_grade["enabled"] = True
+            data["grade"] = grading.clean_grade(current_grade)
+            commit(folder, data, "grade", client)
+    finally:
+        if os.path.exists(temporary):
+            try:
+                os.remove(temporary)
+            except OSError:
+                pass
+    return web.json_response({"lut": entry, "grade": data.get("grade"), "project": data})
+
+
+async def delete_grade_lut(request):
+    """Remove an uploaded .cube LUT from the project and delete its file from luts/."""
+    try:
+        folder = store.slug(request.match_info["name"])
+    except ValueError as error:
+        return refused(plain(error))
+    lut_id = str(request.match_info["lut_id"] or "").strip()
+    if not grading.LUT_ID_RE.match(lut_id):
+        return refused("invalid LUT id")
+    client = request.query.get("client")
+    removed = None
+    async with lock(folder):
+        data = read_project(folder)
+        current_grade = grading.clean_grade(data.get("grade"), strict_lut=False)
+        if not current_grade:
+            return refused("that LUT is not in this project", 404)
+        remaining = []
+        for item in current_grade["luts"]:
+            if item["id"] == lut_id:
+                removed = item
+            else:
+                remaining.append(item)
+        if removed is None:
+            return refused("that LUT is not in this project", 404)
+        current_grade["luts"] = remaining
+        if current_grade.get("lut_id") == lut_id:
+            current_grade["lut_id"] = None
+        cleaned = grading.clean_grade(current_grade)
+        if cleaned is None:
+            data.pop("grade", None)
+        else:
+            data["grade"] = cleaned
+        commit(folder, data, "grade", client)
+
+    luts_base = os.path.realpath(os.path.join(root(), folder, "luts"))
+    candidate = os.path.realpath(os.path.join(luts_base, os.path.basename(removed["file"])))
+    if candidate.startswith(luts_base + os.sep) and os.path.isfile(candidate):
+        try:
+            os.remove(candidate)
+        except OSError:
+            pass
+    return web.json_response({"deleted": lut_id, "grade": data.get("grade"), "project": data})
+
+
+async def grade_preview(request):
+    """Render an explicit FFmpeg-graded preview (single PNG frame or short MP4 clip) using the exact export pipeline."""
+    try:
+        folder = store.slug(request.match_info["name"])
+    except ValueError as error:
+        return refused(plain(error))
+    data = read_project(folder)
+    try:
+        body = await request.json() if request.can_read_body else {}
+    except ValueError:
+        body = {}
+    if not isinstance(body, dict):
+        return refused("send a JSON object")
+
+    mode = str(body.get("mode") or "frame").strip().lower()
+    if mode not in ("frame", "clip"):
+        return refused("mode must be frame or clip")
+
+    default_scale = 1.0 if mode == "frame" else 0.5
+    scale = body.get("scale", default_scale)
+    if scale not in store.EXPORT_SCALES:
+        return refused("scale must be one of %s" % ", ".join("%g" % s for s in store.EXPORT_SCALES))
+
+    saved_grade = data.get("grade") if isinstance(data.get("grade"), dict) else {}
+    saved_luts = list(saved_grade.get("luts") or [])
+    try:
+        if "grade" in body:
+            if body["grade"] is None:
+                effective_grade = None
+            elif isinstance(body["grade"], dict):
+                candidate = dict(body["grade"])
+                candidate["luts"] = saved_luts
+                effective_grade = grading.clean_grade(candidate, strict_lut=False)
+            else:
+                return refused("grade must be an object or null")
+        else:
+            effective_grade = grading.clean_grade(saved_grade, strict_lut=False) if saved_grade else None
+        lut_path = grading.resolve_lut_path(effective_grade, output_path)
+    except ValueError as error:
+        return refused(plain(error))
+
+    paths, sound_paths, effect_paths = _collect_export_media(data)
+    requested_clip = body.get("clip_id")
+    timeline_items = [i for i in data.get("timeline", []) if i.get("clip") in paths]
+    preview_data = copy.deepcopy(data)
+    if effective_grade is not None:
+        preview_data["grade"] = effective_grade
+    else:
+        preview_data.pop("grade", None)
+
+    use_source = False
+    source_clip = None
+    if requested_clip:
+        try:
+            source_clip = store.find_clip(preview_data, requested_clip)
+        except KeyError:
+            return refused("clip %s was not found" % requested_clip, 404)
+        if source_clip["id"] not in paths:
+            return refused("that clip has no rendered take to preview")
+        use_source = True
+    elif not timeline_items:
+        # Fall back to the first rendered clip if the timeline has no rendered clips yet.
+        source_clip = next((c for c in preview_data.get("clips", []) if c["id"] in paths), None)
+        if not source_clip:
+            return refused("render or import a clip first to preview the grade")
+        use_source = True
+
+    preview_dir = os.path.join(root(), folder, "preview")
+    os.makedirs(preview_dir, exist_ok=True)
+    preview_subfolder = "%s/%s/preview" % (store.ROOT, folder)
+    compare = bool(body.get("compare", mode == "frame"))
+
+    if mode == "frame":
+        raw_frame = body.get("frame", 0)
+        if isinstance(raw_frame, bool) or not isinstance(raw_frame, (int, float)):
+            return refused("frame must be a whole number")
+        frame_index = max(0, int(round(raw_frame)))
+
+        if use_source:
+            take = store.active_take(source_clip) or {}
+            total_frames = max(1, int(take.get("frames") or 1))
+            frame_index = min(frame_index, total_frames - 1)
+            key = grading.preview_cache_key({
+                "m": "frame", "src": source_clip["id"], "take": take.get("id"), "f": frame_index,
+                "g": effective_grade, "s": scale,
+            })
+            out_name = "grade_%s.png" % key
+            out_path = os.path.join(preview_dir, out_name)
+            tmp_path = os.path.join(preview_dir, ".grade_%s.tmp.png" % uuid.uuid4().hex)
+            raw_name = None
+            raw_tmp = None
+            try:
+                cmd = grading.clip_frame_preview_command(
+                    paths[source_clip["id"]], frame_index, tmp_path,
+                    grade=effective_grade, lut_path=lut_path, fps=store.FPS,
+                )
+                await run(cmd)
+                os.replace(tmp_path, out_path)
+                if compare:
+                    raw_key = grading.preview_cache_key({
+                        "m": "frame", "src": source_clip["id"], "take": take.get("id"), "f": frame_index, "g": None, "s": scale,
+                    })
+                    raw_name = "grade_%s_raw.png" % raw_key
+                    raw_path = os.path.join(preview_dir, raw_name)
+                    if not os.path.exists(raw_path):
+                        raw_tmp = os.path.join(preview_dir, ".grade_%s.tmp.png" % uuid.uuid4().hex)
+                        raw_cmd = grading.clip_frame_preview_command(
+                            paths[source_clip["id"]], frame_index, raw_tmp,
+                            grade=None, lut_path=None, fps=store.FPS,
+                        )
+                        await run(raw_cmd)
+                        os.replace(raw_tmp, raw_path)
+            except ValueError as error:
+                return refused(plain(error))
+            finally:
+                for leftover in (tmp_path, raw_tmp):
+                    if leftover and os.path.exists(leftover):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+            grading.prune_previews(preview_dir)
+            return web.json_response({
+                "mode": "frame",
+                "source": "clip",
+                "clip_id": source_clip["id"],
+                "frame": frame_index,
+                "filename": out_name,
+                "subfolder": preview_subfolder,
+                **({"raw_filename": raw_name} if raw_name else {}),
+                "active": grading.is_active(effective_grade),
+                "summary": grading.grade_summary(effective_grade),
+            })
+
+        # Timeline frame preview: uses the exact export_command() graph spanning [frame, frame + 1).
+        end = store.scene_end(preview_data)
+        if end <= 0:
+            return refused("there are no rendered clips on the timeline to preview")
+        frame_index = min(frame_index, end - 1)
+        span = {"from": frame_index, "to": frame_index + 1}
+        key = grading.preview_cache_key({
+            "m": "frame", "tl": True, "f": frame_index, "rev": data.get("revision", 0),
+            "g": effective_grade, "s": scale,
+        })
+        out_name = "grade_%s.png" % key
+        out_path = os.path.join(preview_dir, out_name)
+        tmp_path = os.path.join(preview_dir, ".grade_%s.tmp.png" % uuid.uuid4().hex)
+        raw_name = None
+        raw_tmp = None
+        try:
+            async with _cut_caption_overlay(preview_data, preview_dir, scale, span) as overlay:
+                export_args = store.export_command(
+                    preview_data, paths, out_path, scale=scale, quality="high",
+                    effect_paths=effect_paths, span=span, lut_path=lut_path, caption_overlay=overlay,
+                )
+                await run(grading.export_frame_command(export_args, tmp_path))
+                os.replace(tmp_path, out_path)
+                if compare:
+                    raw_key = grading.preview_cache_key({
+                        "m": "frame", "tl": True, "f": frame_index, "rev": data.get("revision", 0), "g": None, "s": scale,
+                    })
+                    raw_name = "grade_%s_raw.png" % raw_key
+                    raw_path = os.path.join(preview_dir, raw_name)
+                    if not os.path.exists(raw_path):
+                        raw_data = dict(preview_data)
+                        raw_data.pop("grade", None)
+                        raw_tmp = os.path.join(preview_dir, ".grade_%s.tmp.png" % uuid.uuid4().hex)
+                        raw_export = store.export_command(
+                            raw_data, paths, raw_path, scale=scale, quality="high",
+                            effect_paths=effect_paths, span=span, caption_overlay=overlay,
+                        )
+                        await run(grading.export_frame_command(raw_export, raw_tmp))
+                        os.replace(raw_tmp, raw_path)
+        except ValueError as error:
+            return refused(plain(error))
+        finally:
+            for leftover in (tmp_path, raw_tmp):
+                if leftover and os.path.exists(leftover):
+                    try:
+                        os.remove(leftover)
+                    except OSError:
+                        pass
+        grading.prune_previews(preview_dir)
+        return web.json_response({
+            "mode": "frame",
+            "source": "timeline",
+            "frame": frame_index,
+            "filename": out_name,
+            "subfolder": preview_subfolder,
+            **({"raw_filename": raw_name} if raw_name else {}),
+            "active": grading.is_active(effective_grade),
+            "summary": grading.grade_summary(effective_grade),
+        })
+
+    # Clip preview mode: renders a real MP4 via store.export_command() for marked range or short window.
+    if use_source:
+        take = store.active_take(source_clip) or {}
+        total_frames = max(1, int(take.get("frames") or store.FPS))
+        start = max(0, min(int(round(body.get("frame", 0) or 0)), total_frames - 1))
+        stop = min(total_frames, start + grading.PREVIEW_CLIP_DEFAULT_FRAMES)
+        if stop - start < min(total_frames, grading.PREVIEW_CLIP_DEFAULT_FRAMES):
+            start = max(0, stop - grading.PREVIEW_CLIP_DEFAULT_FRAMES)
+        preview_data["timeline"] = [{"id": "preview_item", "clip": source_clip["id"], "start": 0, "in": 0, "out": total_frames}]
+        preview_data["sounds"] = []
+        preview_data["effects"] = []
+        span = {"from": start, "to": stop}
+    else:
+        end = store.scene_end(preview_data)
+        if end <= 0:
+            return refused("there are no rendered clips on the timeline to preview")
+        if body.get("range") is not None:
+            try:
+                first, last = store.export_window(preview_data, body["range"])
+            except ValueError as error:
+                return refused(plain(error))
+            if last - first > grading.PREVIEW_CLIP_MAX_FRAMES:
+                return refused("clip preview supports up to %d seconds; narrow the marked range or use Export"
+                               % (grading.PREVIEW_CLIP_MAX_FRAMES // store.FPS))
+            span = {"from": first, "to": last}
+        else:
+            raw_frame = body.get("frame", 0)
+            start = max(0, min(int(round(raw_frame or 0)), end - 1))
+            stop = min(end, start + grading.PREVIEW_CLIP_DEFAULT_FRAMES)
+            if stop - start < min(end, grading.PREVIEW_CLIP_DEFAULT_FRAMES):
+                start = max(0, stop - grading.PREVIEW_CLIP_DEFAULT_FRAMES)
+            span = {"from": start, "to": stop}
+
+    key = grading.preview_cache_key({
+        "m": "clip", "src": source_clip["id"] if use_source else "timeline",
+        "span": span, "rev": data.get("revision", 0), "g": effective_grade, "s": scale,
+    })
+    out_name = "grade_%s.mp4" % key
+    out_path = os.path.join(preview_dir, out_name)
+    tmp_path = os.path.join(preview_dir, ".grade_%s.tmp.mp4" % uuid.uuid4().hex)
+    try:
+        async with _cut_caption_overlay({} if use_source else preview_data, preview_dir, scale, span) as overlay:
+            args = store.export_command(
+                preview_data, paths, tmp_path, scale=scale, quality="small",
+                sound_paths=None if use_source else sound_paths, effect_paths=None if use_source else effect_paths,
+                span=span, lut_path=lut_path, caption_overlay=overlay,
+            )
+            await run(args)
+        os.replace(tmp_path, out_path)
+    except ValueError as error:
+        return refused(plain(error))
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    grading.prune_previews(preview_dir)
+    return web.json_response({
+        "mode": "clip",
+        "source": "clip" if use_source else "timeline",
+        "range": span,
+        "seconds": round((span["to"] - span["from"]) / float(store.FPS), 2),
+        "filename": out_name,
+        "subfolder": preview_subfolder,
+        "active": grading.is_active(effective_grade),
+        "summary": grading.grade_summary(effective_grade),
+    })
+
+async def captions_status(request):
+    """Report optional local Whisper availability and caption style presets without downloading models."""
+    return web.json_response({"whisper": captions.whisper_status(), "presets": captions.preset_list()})
+
+
+async def generate_captions(request):
+    """Transcribe the project's cut audio (whole timeline or marked range) with optional local Whisper."""
+    name = store.slug(request.match_info["name"])
+    status = captions.whisper_status()
+    if not status["available"]:
+        return refused(status["install_hint"], 400, whisper=status)
+    data = read_project(name)
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    body = body if isinstance(body, dict) else {}
+    model = str(body.get("model") or captions.DEFAULT_WHISPER_MODEL).strip()
+    language = str(body.get("language") or "").strip() or None
+    replace = body.get("replace", True) is not False
+    span = body.get("range")
+    client = body.get("client") or request.query.get("client")
+    start_fp = captions.transcription_fingerprint(data)
+    base_revision = body.get("base_revision")
+    if base_revision is not None:
+        try:
+            expected_rev = int(base_revision)
+        except (TypeError, ValueError):
+            return refused("base_revision must be an integer")
+        if expected_rev != data.get("revision", 0):
+            earlier = read_revision(name, expected_rev)
+            if earlier is None or captions.transcription_fingerprint(earlier) != start_fp:
+                return refused("the timeline cut or captions changed; refresh and run Transcribe again", 409, stale=True)
+    offset_frames = 0
+    span_window = None
+    if span is not None:
+        try:
+            span_window = store.export_window(data, span)
+            offset_frames = span_window[0]
+        except ValueError as error:
+            return refused(plain(error))
+
+    paths = {}
+    for clip in data.get("clips", []):
+        take = store.active_take(clip)
+        if take:
+            try:
+                found = output_path(take.get("subfolder"), take["file"])
+            except web.HTTPException:
+                continue
+            if os.path.exists(found):
+                paths[clip["id"]] = found
+    sound_paths = {}
+    for sound in data.get("sounds") or []:
+        try:
+            found = output_path(sound.get("subfolder"), sound["file"])
+        except web.HTTPException:
+            continue
+        if os.path.exists(found):
+            sound_paths[sound["id"]] = found
+
+    work_dir = tempfile.mkdtemp(prefix=".captions_asr_", dir=os.path.join(root(), name))
+    wav_path = os.path.join(work_dir, "cut_audio.wav")
+    try:
+        try:
+            cmd = captions.build_cut_audio_command(store, data, paths, wav_path, sound_paths=sound_paths, span=span)
+        except ValueError as error:
+            return refused(plain(error))
+        await run(cmd)
+        try:
+            result = await asyncio.to_thread(
+                captions.transcribe_audio, wav_path,
+                model_size=model, language=language, fps=store.FPS, offset_frames=offset_frames,
+            )
+        except captions.WhisperUnavailableError as error:
+            return refused(str(error), 400, whisper=captions.whisper_status())
+        except ValueError as error:
+            return refused(plain(error))
+        except Exception as error:
+            return refused("local Whisper failed: %s" % plain(error), 500)
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+    new_cues = result["cues"]
+    async with lock(name):
+        fresh = read_project(name)
+        if captions.transcription_fingerprint(fresh) != start_fp:
+            return refused(
+                "the timeline cut or captions changed while transcription was running; run Transcribe again so your edits are not overwritten",
+                409, stale=True,
+            )
+        cap = captions.ensure_captions(fresh)
+        if replace:
+            if span_window is not None:
+                first, last = span_window
+                cap["cues"] = captions.replace_cues_in_range(cap["cues"], new_cues, first, last)
+            else:
+                cap["cues"] = new_cues
+        else:
+            cap["cues"] = cap["cues"] + new_cues
+        fresh["captions"] = captions.clean_captions(cap)
+        commit(name, fresh, "captions", client)
+    return web.json_response({
+        "revision": fresh["revision"],
+        "project": fresh,
+        "added": len(new_cues),
+        "backend": result["backend"],
+        "model": result["model"],
+        "language": result.get("language"),
+    })
+
+
+async def import_captions(request):
+    """Import SubRip (.srt) cues into the project via JSON body or multipart file upload."""
+    name = store.slug(request.match_info["name"])
+    client = request.query.get("client")
+    mode = "replace"
+    offset = 0
+    if (request.content_type or "").startswith("multipart/"):
+        form = await request.post()
+        part = form.get("file")
+        if part is None or not hasattr(part, "file"):
+            return refused("choose an .srt file to import")
+        raw_bytes = part.file.read(4 << 20)
+        try:
+            srt_text = raw_bytes.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            srt_text = raw_bytes.decode("latin-1", errors="replace")
+        mode = str(form.get("mode") or "replace")
+        try:
+            offset = int(form.get("offset") or 0)
+        except (TypeError, ValueError):
+            return refused("offset must be an integer frame count")
+        client = form.get("client") or client
+    else:
+        try:
+            body = await request.json()
+        except ValueError:
+            return refused("send JSON with an srt string or upload an .srt file")
+        if not isinstance(body, dict):
+            return refused("send JSON with an srt string")
+        srt_text = body.get("srt") or ""
+        mode = str(body.get("mode") or "replace")
+        try:
+            offset = int(body.get("offset") or 0)
+        except (TypeError, ValueError):
+            return refused("offset must be an integer frame count")
+        client = body.get("client") or client
+
+    try:
+        cues = captions.parse_srt(srt_text, fps=store.FPS, offset_frames=offset)
+    except ValueError as error:
+        return refused(plain(error))
+
+    async with lock(name):
+        data = read_project(name)
+        cap = captions.ensure_captions(data)
+        if mode == "merge":
+            cap["cues"] = cap["cues"] + cues
+        else:
+            cap["cues"] = cues
+        data["captions"] = captions.clean_captions(cap)
+        commit(name, data, "captions", client)
+    return web.json_response({"revision": data["revision"], "project": data, "count": len(cues)})
+
+
+async def export_captions_srt(request):
+    """Download the project's captions as an .srt file, optionally clipped/rebased to ?from=&to=."""
+    name = store.slug(request.match_info["name"])
+    data = read_project(name)
+    span = None
+    if "from" in request.query or "to" in request.query:
+        try:
+            span = store.export_window(data, {"from": int(request.query["from"]), "to": int(request.query["to"])})
+        except (KeyError, ValueError) as error:
+            return refused(plain(error))
+    cap = captions.project_captions(data)
+    srt = captions.format_srt(cap["cues"], fps=store.FPS, span=span)
+    suffix = "_%d-%d" % span if span else ""
+    return web.Response(
+        text=srt,
+        content_type="text/plain",
+        charset="utf-8",
+        headers={"Content-Disposition": 'attachment; filename="%s%s.srt"' % (name, suffix)},
+    )
+
+
+async def upload_caption_font(request):
+    """Upload a custom .ttf or .otf font into the project's assets folder and assign it to captions."""
+    name = store.slug(request.match_info["name"])
+    read_project(name)
+    client = request.query.get("client")
+    form = await request.post()
+    part = form.get("file")
+    if part is None or not hasattr(part, "file"):
+        return refused("choose a .ttf or .otf font file to upload")
+    original = os.path.basename(part.filename or "font.ttf")
+    ext = os.path.splitext(original)[1].lower()
+    if ext not in captions.FONT_EXTENSIONS:
+        return refused("use a .ttf or .otf font file")
+    raw_bytes = part.file.read(captions.MAX_FONT_BYTES + 1)
+    if not raw_bytes or len(raw_bytes) > captions.MAX_FONT_BYTES:
+        return refused("font file must be between 1 byte and 20 MB")
+    target, asset = asset_target(name, ext)
+    try:
+        with open(target, "wb") as handle:
+            handle.write(raw_bytes)
+        captions.validate_font_file(target)
+    except ValueError as error:
+        if os.path.exists(target):
+            os.remove(target)
+        return refused(plain(error))
+
+    font_asset = dict(asset, name=original[:120])
+    async with lock(name):
+        data = read_project(name)
+        cap = captions.ensure_captions(data)
+        cap["style"]["font"] = font_asset
+        data["captions"] = captions.clean_captions(cap)
+        commit(name, data, "captions", client)
+    return web.json_response({"font": font_asset, "revision": data["revision"], "project": data})
+
+
 ROUTES = (
     ("GET", "/h3take/api/sizes", "sizes"),
     ("GET", "/h3take/api/queue", "render_queue"),
@@ -4601,7 +5786,9 @@ ROUTES = (
     ("GET", "/h3take/api/project/{name}/history", "history"),
     ("POST", "/h3take/api/project/{name}/restore", "restore"),
     ("POST", "/h3take/api/project/{name}/ops", "operations"),
+    ("POST", "/h3take/api/project/{name}/audio-edit", "audio_edit"),
     ("POST", "/h3take/api/project/{name}/render", "render"),
+    ("POST", "/h3take/api/project/{name}/render/seed-hunt", "seed_hunt"),
     ("POST", "/h3take/api/project/{name}/sprite-export", "sprite_export"),
     ("POST", "/h3take/api/project/{name}/sprite-atlas", "sprite_atlas"),
     ("POST", "/h3take/api/project/{name}/sprite-self-pin", "sprite_self_pin"),
@@ -4616,7 +5803,18 @@ ROUTES = (
     ("GET", "/h3take/api/project/{name}/wait", "wait"),
     ("POST", "/h3take/api/project/{name}/graph", "graph"),
     ("POST", "/h3take/api/project/{name}/export", "export"),
+    ("POST", "/h3take/api/project/{name}/grade/lut", "upload_grade_lut"),
+    ("DELETE", "/h3take/api/project/{name}/grade/lut/{lut_id}", "delete_grade_lut"),
+    ("POST", "/h3take/api/project/{name}/grade/preview", "grade_preview"),
+    ("GET", "/h3take/api/captions/status", "captions_status"),
+    ("POST", "/h3take/api/project/{name}/captions/generate", "generate_captions"),
+    ("POST", "/h3take/api/project/{name}/captions/import", "import_captions"),
+    ("GET", "/h3take/api/project/{name}/captions/export.srt", "export_captions_srt"),
+    ("POST", "/h3take/api/project/{name}/captions/font", "upload_caption_font"),
     ("POST", "/h3take/api/project/{name}/asset", "upload"),
+    ("GET", "/h3take/api/voice-lab", "voice_lab_status"),
+    ("POST", "/h3take/api/project/{name}/voice-lab", "start_voice_lab"),
+    ("GET", "/h3take/api/project/{name}/voice-lab/{job}", "voice_lab_result"),
     ("POST", "/h3take/api/project/{name}/rate", "rate"),
     ("GET", "/h3take/api/settings", "settings"),
     ("GET", "/h3take/api/looks", "look_library"),

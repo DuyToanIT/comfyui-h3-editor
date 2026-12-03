@@ -6,6 +6,7 @@
 <title>H3 Editor</title>
 <link rel="stylesheet" href="/h3take/editor-files/editor.css?v=__VERSION__">
 <link rel="stylesheet" href="/h3take/editor-files/sprites.css?v=__VERSION__">
+<link rel="stylesheet" href="/h3take/editor-files/grading.css?v=__VERSION__">
 </head>
 <body>
 <div class="app" id="app">
@@ -111,6 +112,8 @@
       <div id="castMenu" class="menu" popover role="menu" aria-label="Add to the cast">
         <button id="addCast" role="menuitem"><b>Add reference</b><span>A picture of a person, a product or a place to keep the same in every clip</span></button>
         <button id="addVoice" role="menuitem"><b>Add voice</b><span>A voice with no picture, such as a narrator</span></button>
+        <button id="voiceLabOpen" role="menuitem"><b>Voice Lab</b><span>Design a voice or synthesize speech from a reference</span></button>
+        <button id="referenceLab" role="menuitem"><b>Reference Lab</b><span>Generate character sheets, locations and camera layouts</span></button>
         <button id="addFromCatalog" role="menuitem"><b>From the catalog</b><span>Someone you saved in another project, with their pictures and voice</span></button>
         <button id="addRefmod" role="menuitem" hidden><b>Add RefMod</b><span>A cast member from a RefMod, a reference saved with the ComfyUI-MiniMaxH3Mod pack</span></button>
       </div>
@@ -121,6 +124,9 @@
       <input id="importFile" type="file" accept="video/*,image/png,image/jpeg,image/webp" hidden>
       <input id="voiceFile" type="file" accept="audio/*" hidden>
       <input id="soundFile" type="file" accept="audio/*" hidden>
+      <input id="srtFile" type="file" accept=".srt,text/plain" hidden>
+      <input id="captionFontFile" type="file" accept=".ttf,.otf" hidden>
+      <input id="directorPresetFile" type="file" accept=".json,application/json" hidden>
     </aside>
 
     <div class="splitter-v" id="splitBin" role="separator" aria-orientation="vertical" aria-label="Resize the clips panel" title="Drag to resize. Double-click to reset." tabindex="0"></div>
@@ -135,12 +141,27 @@
             <input id="comparePosition" type="range" min="0" max="100" value="50" aria-label="Take comparison divider">
           </div>
           <canvas id="vfx" hidden></canvas>
+          <div id="captionOverlay" class="caption-overlay" aria-hidden="true" hidden></div>
           <img id="preview" alt="Live render preview" hidden>
           <video id="motion" playsinline loop hidden></video>
           <canvas id="noteLayer" class="note-layer" aria-hidden="true"></canvas>
         </div>
         <div id="compareBar" class="source-tag compare-bar" hidden>
           <span id="compareA"></span><span id="compareB"></span><button id="compareParams" class="quiet" type="button">Compare params…</button><button id="compareClose" class="quiet" type="button">Done</button>
+        </div>
+        <div id="editMaskLayer" class="edit-mask-layer" hidden>
+          <div id="editMaskBox" class="edit-mask-box" tabindex="0" role="group" aria-label="Edit mask region. Drag to move, drag corners to resize, arrow keys move, Alt+arrow keys resize, Enter applies.">
+            <span class="edit-mask-handle nw" data-handle="nw" aria-hidden="true"></span>
+            <span class="edit-mask-handle ne" data-handle="ne" aria-hidden="true"></span>
+            <span class="edit-mask-handle sw" data-handle="sw" aria-hidden="true"></span>
+            <span class="edit-mask-handle se" data-handle="se" aria-hidden="true"></span>
+          </div>
+        </div>
+        <div id="editMaskBar" class="source-tag edit-mask-bar" hidden role="toolbar" aria-label="Video edit mask controls">
+          <span id="editMaskReadout" aria-live="polite"></span>
+          <button id="editMaskReset" class="quiet" type="button">Reset</button>
+          <button id="editMaskCancel" class="quiet" type="button">Cancel</button>
+          <button id="editMaskDone" class="primary" type="button">Use mask</button>
         </div>
         <div id="slate" class="slate"></div>
         <div id="live" class="live" hidden></div>
@@ -413,6 +434,7 @@
       </div>
       <button id="addSound" class="quiet" title="Lay music, narration or another sound under the cut, on a lane of its own">Add sound</button>
       <button id="addEffect" class="quiet" title="Add a clip drawn by code on the VFX lane, over the picture at the playhead">Add VFX</button>
+      <button id="addCaption" class="quiet" title="Open captions and add a caption at the playhead">Captions</button>
       <button id="addStyleMarker" class="quiet" title="Blend styles within one generated clip (experimental)">Style marker</button>
       <button id="rate" class="quiet" title="Rate a range of the cut against a rubric with Gemini. Mark a range with I and O, or Shift-drag on the ruler">Rate</button>
       <div class="spacer"></div>
@@ -420,12 +442,13 @@
       <label class="zoom">Zoom <input id="zoom" type="range" min="0.1" max="12" step="0.1" value="3"></label>
     </div>
     <div class="tl-body" id="tlBody">
-      <div class="tl-heads"><div class="tl-head ruler-head"></div><div class="tl-head" title="Experimental style blends inside generated clips">Look</div><div class="tl-head" title="Clips drawn by code, over the picture below them">VFX</div><div class="tl-head">Picture</div><div class="tl-head" id="pictureSoundHead">Sound</div></div>
+      <div class="tl-heads"><div class="tl-head ruler-head"></div><div class="tl-head" title="Experimental style blends inside generated clips">Look</div><div class="tl-head" title="Clips drawn by code, over the picture below them">VFX</div><div class="tl-head caption-lane-head" id="captionLaneHead" title="Timeline captions — click to edit captions">Captions</div><div class="tl-head">Picture</div><div class="tl-head" id="pictureSoundHead">Sound</div></div>
       <div class="tl-scroll" id="tlScroll">
         <div class="tl-content" id="tlContent">
           <div class="ruler" id="ruler"></div>
           <div class="lane styles" id="laneStyle"></div>
           <div class="lane x" id="laneX"></div>
+          <div class="lane cap" id="laneCap"></div>
           <div class="lane v" id="laneV"></div>
           <div class="lane a" id="laneA"></div>
           <div class="range" id="range" hidden><span class="range-in">In</span><span class="range-out">Out</span></div>
@@ -509,6 +532,9 @@
         <option value="prop">Static prop (4 MP)</option>
         <option value="state_variant">Paired state variant (unlit → lit)</option>
         <option value="turnaround">Character turnaround plate</option>
+        <option value="character_sheet">Character reference sheet</option>
+        <option value="environment_sheet">Environment reference sheet</option>
+        <option value="camera_layout">Camera layout guide</option>
       </select></label>
       <label class="field"><span>Asset name</span><input id="spritePropName" required maxlength="64" autocomplete="off" placeholder="stone_lantern"></label>
       <label class="field"><span id="spritePropDescLabel">Prop description</span><textarea id="spritePropDescription" rows="3" placeholder="Mossy carved stone lantern with weathered roof and iron brackets."></textarea></label>
@@ -519,10 +545,10 @@
           <option value="portrait">Portrait · 1664×2496</option>
           <option value="landscape">Landscape · 2496×1664</option>
         </select></label>
-        <label class="choice"><span>Style reference</span><select id="spritePropStyleRef"></select></label>
+        <label class="choice"><span id="spritePropStyleRefLabel">Style reference</span><select id="spritePropStyleRef"></select></label>
       </div>
       <div id="spritePropBaseField" hidden>
-        <label class="choice"><span id="spritePropBaseLabel">Base prop image</span><select id="spritePropBaseRef"></select></label>
+        <label class="choice" id="spritePropBaseSelect"><span id="spritePropBaseLabel">Base prop image</span><select id="spritePropBaseRef"></select></label>
         <div class="sprite-prop-upload">
           <button id="spritePropUploadBase" class="quiet" type="button">Upload image…</button>
           <span id="spritePropBaseStatus" class="hint"></span>
@@ -551,7 +577,7 @@
       <p class="hint" id="spritePropHint">Renders at ≥ 4 MP with MiniMax-H3-Image, BiRefNet cutout and H3DefringeMatte into the project's props/ folder.</p>
       <div class="sprite-prop-gallery-wrap">
         <div class="sprite-prop-gallery-head">
-          <span>Generated props &amp; plates</span>
+          <span>Generated images</span>
           <button id="spritePropRefresh" class="quiet" type="button">Refresh</button>
         </div>
         <div id="spritePropGallery" class="sprite-prop-gallery"></div>
@@ -649,17 +675,154 @@
   </div>
 </dialog>
 
-<dialog id="promptEdit" class="keys exporter" aria-labelledby="promptEditTitle">
+<dialog id="lyricCut" class="keys exporter" aria-labelledby="lyricCutTitle">
+  <form id="lyricCutForm">
+    <div class="keys-head"><h2 id="lyricCutTitle">Cut to lyrics</h2><button id="lyricCutClose" class="quiet" type="button">Close</button></div>
+    <div class="exporter-body">
+      <p id="lyricCutSound" class="exporter-summary"></p>
+      <label class="field"><span>LRC file</span><input id="lyricCutFile" type="file" accept=".lrc,text/plain"></label>
+      <label class="field"><span>Timestamped lyrics</span><textarea id="lyricCutText" rows="5" maxlength="200000" required placeholder="[00:04.25] First line"></textarea></label>
+      <p class="hint">Splits rendered picture clips at lyric times, aligned to this sound's trim and position.</p>
+      <p id="lyricCutStatus" class="hint" role="status"></p>
+    </div>
+    <div class="exporter-foot"><span class="spacer"></span><button id="lyricCutGo" class="primary" type="submit">Split picture clips</button></div>
+  </form>
+</dialog>
+
+<dialog id="voiceLab" class="keys exporter" aria-labelledby="voiceLabTitle">
+  <form id="voiceLabForm">
+    <div class="keys-head"><h2 id="voiceLabTitle">Voice Lab</h2><button id="voiceLabClose" class="quiet" type="button">Close</button></div>
+    <div class="exporter-body">
+      <label class="choice"><span>Mode</span><select id="voiceLabMode"><option value="design">Voice design</option><option value="clone">Voice clone</option></select></label>
+      <label class="field"><span>Text to speak</span><textarea id="voiceLabText" rows="3" maxlength="600" required autofocus></textarea></label>
+      <label class="field" id="voiceLabDesign"><span>Voice traits</span><input id="voiceLabTraits" maxlength="200" placeholder="male, young adult, low pitch"></label>
+      <div id="voiceLabClone" hidden>
+        <label class="field"><span>Reference audio</span><input id="voiceLabReference" type="file" accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.opus,.aac"></label>
+        <p id="voiceLabReferenceHint" class="hint"></p>
+        <label class="field"><span>Words spoken in the reference</span><textarea id="voiceLabTranscript" rows="2" maxlength="500"></textarea></label>
+      </div>
+      <p id="voiceLabStatus" class="hint" role="status"></p>
+      <audio id="voiceLabPreview" controls hidden></audio>
+    </div>
+    <div class="exporter-foot"><button id="voiceLabUse" type="button" class="quiet" hidden>Use as cast voice</button><span class="spacer"></span><button id="voiceLabGenerate" class="primary" type="submit" disabled>Generate</button></div>
+  </form>
+</dialog>
+
+<dialog id="seedHunt" class="keys exporter" aria-labelledby="seedHuntTitle">
+  <form id="seedHuntForm">
+    <div class="keys-head"><h2 id="seedHuntTitle">Seed Hunt</h2><button id="seedHuntClose" class="quiet" type="button">Close</button></div>
+    <div class="exporter-body">
+      <p id="seedHuntShot" class="exporter-summary"></p>
+      <label class="field"><span>Drafts to render</span><input id="seedHuntCount" type="number" min="2" max="8" step="1" value="4" required autofocus></label>
+      <p class="hint">Each draft uses a different seed. Compare the results in Takes and finish the draft you choose.</p>
+      <p id="seedHuntStatus" class="hint" role="status"></p>
+    </div>
+    <div class="exporter-foot"><span class="spacer"></span><button id="seedHuntSubmit" class="primary" type="submit">Queue drafts</button></div>
+  </form>
+</dialog>
+
+<dialog id="promptEdit" class="keys exporter prompt-edit-dialog" aria-labelledby="promptEditTitle">
   <form id="promptEditForm">
     <div class="keys-head"><h2 id="promptEditTitle">Edit with prompt</h2><button id="promptEditCancel" class="quiet" type="button">Cancel</button></div>
     <div class="exporter-body">
       <p id="promptEditRange" class="exporter-summary"></p>
+      <div class="prompt-edit-range-row">
+        <div class="halves">
+          <label class="field"><span>In frame</span><input id="promptEditIn" type="number" min="0" step="1" value="0"></label>
+          <label class="field"><span>Out frame</span><input id="promptEditOut" type="number" min="1" step="1" value="48"></label>
+        </div>
+        <div class="prompt-edit-range-actions">
+          <button id="promptEditUseMarked" class="quiet small" type="button" hidden>Use marked In/Out</button>
+          <button id="promptEditUseFull" class="quiet small" type="button">Use full take</button>
+        </div>
+      </div>
+      <label class="choice"><span>Edit target</span><select id="promptEditScope">
+        <option value="whole">Whole frame</option>
+        <option value="region">Mask region (in viewer)</option>
+        <option value="outpaint">Outpaint canvas</option>
+      </select></label>
+      <fieldset id="promptEditRegionPanel" class="prompt-edit-subpanel" hidden>
+        <legend>Mask region (source pixels)</legend>
+        <div class="prompt-edit-panel-head">
+          <span id="promptEditRegionSummary" class="hint" aria-live="polite"></span>
+          <div class="prompt-edit-panel-actions">
+            <button id="promptEditDrawMask" class="quiet small" type="button">Draw in viewer…</button>
+            <button id="promptEditRegionReset" class="quiet small" type="button">Reset</button>
+          </div>
+        </div>
+        <div class="edit-coords-grid">
+          <label class="field"><span>X (px)</span><input id="promptEditRegionX" type="number" min="0" step="1" value="0"></label>
+          <label class="field"><span>Y (px)</span><input id="promptEditRegionY" type="number" min="0" step="1" value="0"></label>
+          <label class="field"><span>Width (px)</span><input id="promptEditRegionW" type="number" min="1" step="1" value="64"></label>
+          <label class="field"><span>Height (px)</span><input id="promptEditRegionH" type="number" min="1" step="1" value="64"></label>
+        </div>
+        <div class="halves">
+          <label class="field"><span>Edge feather (px)</span><input id="promptEditRegionFeather" type="number" min="0" max="64" step="1" value="8"></label>
+          <label class="check prompt-edit-check"><input id="promptEditCropRepaint" type="checkbox"><span>Close-up crop repaint (distant face / detail)</span></label>
+        </div>
+        <p id="promptEditRegionHint" class="hint">Pixels outside the mask, frames outside the range, and original audio stay untouched.</p>
+      </fieldset>
+      <fieldset id="promptEditOutpaintPanel" class="prompt-edit-subpanel" hidden>
+        <legend>Canvas outpaint (% of source)</legend>
+        <div class="prompt-edit-panel-head">
+          <span id="promptEditOutpaintSummary" class="hint" aria-live="polite"></span>
+          <div class="prompt-edit-panel-actions">
+            <button id="promptEditOut169" class="quiet small" type="button">16:9</button>
+            <button id="promptEditOut916" class="quiet small" type="button">9:16</button>
+            <button id="promptEditOut11" class="quiet small" type="button">1:1</button>
+            <button id="promptEditOutAll" class="quiet small" type="button">+20%</button>
+            <button id="promptEditOutReset" class="quiet small" type="button">Reset</button>
+          </div>
+        </div>
+        <div class="edit-coords-grid">
+          <label class="field"><span>Left (%)</span><input id="promptEditOutLeft" type="number" min="0" max="100" step="5" value="25"></label>
+          <label class="field"><span>Right (%)</span><input id="promptEditOutRight" type="number" min="0" max="100" step="5" value="25"></label>
+          <label class="field"><span>Top (%)</span><input id="promptEditOutTop" type="number" min="0" max="100" step="5" value="0"></label>
+          <label class="field"><span>Bottom (%)</span><input id="promptEditOutBottom" type="number" min="0" max="100" step="5" value="0"></label>
+        </div>
+        <label class="field"><span>Edge feather (px)</span><input id="promptEditOutFeather" type="number" min="0" max="64" step="1" value="8"></label>
+        <p class="hint">Original interior pixels and audio stay preserved while new margins are generated around them.</p>
+      </fieldset>
       <label class="field"><span id="promptEditTextLabel">What should change?</span><textarea id="promptEditText" rows="4" maxlength="12000" required autofocus data-cast-mention="visual" placeholder="Turn the scene into black and white. Keep the same framing and movement."></textarea></label>
-      <label class="field"><span id="promptEditImageLabel">Replacement first frame (optional)</span><input id="promptEditFirst" type="file" accept="image/png,image/jpeg,image/webp"></label>
+      <label class="field" id="promptEditFirstField"><span id="promptEditImageLabel">Replacement first frame (optional)</span><input id="promptEditFirst" type="file" accept="image/png,image/jpeg,image/webp"></label>
       <label class="choice"><span>Render quality</span><select id="promptEditQuality"><option value="draft">Draft</option><option value="final">Final</option></select></label>
       <p id="promptEditStatus" class="hint" aria-live="polite">The edit appears in Takes and keeps the source audio.</p>
     </div>
     <div class="exporter-foot"><span class="spacer"></span><button id="promptEditRender" class="primary" type="submit">Render new take</button></div>
+  </form>
+</dialog>
+
+<dialog id="audioEdit" class="keys exporter" aria-labelledby="audioEditTitle" aria-describedby="audioEditSummary">
+  <form id="audioEditForm">
+    <div class="keys-head"><h2 id="audioEditTitle">Edit audio</h2><button id="audioEditCancel" class="quiet" type="button">Cancel</button></div>
+    <div class="exporter-body">
+      <p id="audioEditSummary" class="exporter-summary"></p>
+      <fieldset class="audio-edit-group">
+        <legend>Range</legend>
+        <div class="packer-levels">
+          <label class="packer-level" id="audioEditScopeMarkedRow"><input id="audioEditScopeMarked" name="audioEditScope" type="radio" value="marked"><span><b>Marked In/Out</b><small id="audioEditMarkedDesc"></small></span></label>
+          <label class="packer-level"><input id="audioEditScopeFull" name="audioEditScope" type="radio" value="full" checked><span><b>Full clip</b><small id="audioEditFullDesc"></small></span></label>
+        </div>
+      </fieldset>
+      <fieldset class="audio-edit-group">
+        <legend>Action</legend>
+        <div class="packer-levels">
+          <label class="packer-level"><input id="audioEditModeReplace" name="audioEditMode" type="radio" value="replace" checked><span><b>Replace audio</b><small>Upload an audio file to replace this range</small></span></label>
+          <label class="packer-level"><input id="audioEditModeMute" name="audioEditMode" type="radio" value="mute"><span><b>Mute range</b><small>Silence this range while keeping audio outside it</small></span></label>
+          <label class="packer-level" id="audioEditModeRegenerateRow"><input id="audioEditModeRegenerate" name="audioEditMode" type="radio" value="regenerate"><span><b>Redo sound (AI prompt)</b><small id="audioEditRegenerateDesc">Regenerate 2–15 s of sound or dialogue with H3 while keeping all picture frames</small></span></label>
+        </div>
+      </fieldset>
+      <div id="audioEditFileWrap">
+        <label class="field"><span>Replacement audio file</span><input id="audioEditFile" type="file" accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.opus,.aac" aria-describedby="audioEditFileHint"></label>
+        <p id="audioEditFileHint" class="hint">WAV, MP3, FLAC, M4A, OGG, OPUS or AAC. Trimmed or padded with silence to match the selected range.</p>
+      </div>
+      <div id="audioEditPromptWrap" hidden>
+        <label class="field"><span>Sound or dialogue prompt</span><textarea id="audioEditPrompt" rows="4" maxlength="12000" aria-describedby="audioEditPromptHint" placeholder="Heavy rain on glass, distant thunder, and a calm voice saying: We need to leave now."></textarea></label>
+        <p id="audioEditPromptHint" class="hint">Queues an H3 render (2–15 s) and uses only its generated sound inside this range, keeping all picture frames and audio outside it.</p>
+      </div>
+      <p id="audioEditStatus" class="hint" role="status" aria-live="polite" aria-atomic="true"></p>
+    </div>
+    <div class="exporter-foot"><span class="spacer"></span><button id="audioEditApply" class="primary" type="submit">Create audio take</button></div>
   </form>
 </dialog>
 
@@ -769,6 +932,7 @@
         <option value="small">Smaller file</option>
       </select></label>
     </div>
+    <label class="check" id="exporterCaptionsRow" hidden><input id="exporterCaptions" type="checkbox" checked><span id="exporterCaptionsLabel">Burn in captions</span></label>
     <label class="check"><input id="exporterDownload" type="checkbox" checked><span>Download it to this computer when it is done</span></label>
     <p id="exporterResult" class="hint" aria-live="polite"></p>
   </div>
@@ -803,6 +967,15 @@
     <div id="writerPreview" class="writer-preview"></div>
   </div>
   <div class="exporter-foot"><button id="writerGo" class="quiet"></button><span class="spacer"></span><button id="writerUse" class="primary" disabled></button></div>
+</dialog>
+<dialog id="directorPreset" class="keys exporter writer" aria-labelledby="directorPresetTitle">
+  <div class="keys-head"><h2 id="directorPresetTitle">Director instruction preset</h2><button id="directorPresetClose" class="quiet">Close</button></div>
+  <div class="exporter-body">
+    <p class="hint">Instruction presets steer shot planning, prompt enhancement and frame analysis. Stored in this browser only. Exports contain instructions only — provider addresses, models and API keys are never included.</p>
+    <div id="directorPresetFields"></div>
+    <p id="directorPresetResult" class="hint" aria-live="polite"></p>
+  </div>
+  <div class="exporter-foot"><button id="directorPresetDelete" class="quiet danger" hidden>Delete</button><button id="directorPresetExport" class="quiet">Export JSON</button><span class="spacer"></span><button id="directorPresetSave" class="primary">Save preset</button></div>
 </dialog>
 <dialog id="picker" class="keys picker" aria-labelledby="pickerTitle">
   <div class="keys-head"><h2 id="pickerTitle">Add a LoRA</h2><button id="pickerClose" class="quiet">Close</button></div>

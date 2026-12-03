@@ -70,8 +70,30 @@ import { VfxRuntime } from "./vfx-runtime.js";
 import { buildSpriteConfig, CAST_VIEWS, installSprites } from "./sprites.js";
 import { installQueue } from "./queue.js";
 import { cropWindow, editCrop } from "./crop.js";
+import {
+  buildPromptEditPayload,
+  clampRegion,
+  DEFAULT_FEATHER_PX,
+  defaultRegionInView,
+  initialEditRange,
+  nudgeRegion,
+  outpaintLayout,
+  outpaintPresetForRatio,
+  pixelsToRegion,
+  regionToPixels,
+  sourceRegionToViewer,
+  validateEditRange,
+  validateOutpaint,
+  viewerPointToSource,
+  visibleSourceBox,
+} from "./video-edit.js";
 import * as writer from "./writer.js";
+import {
+  CAPTION_POSITIONS, CAPTION_PRESETS, activeCuesAt, clampCueTiming, ensureCaptions,
+  loadCaptionFont, overlayStylesFor, readCaptions, sortCues,
+} from "./captions.js";
 import { curveLevel, soundEnvelope, resumeSoundMixer, setMediaLevel, setSoundLevel, disconnectSound } from "./sound-envelope.js?v=track";
+import { isGradeActive, renderGradeTab, resetGradePreviewState } from "./grading.js";
 
 const state = {
   folder: null,
@@ -107,6 +129,7 @@ const state = {
   bin: null,
   sound: null,
   effect: null,
+  caption: null,
   range: null,
   sourceRange: null,
   comparison: null,
@@ -151,6 +174,7 @@ function activeTake(clip) {
 }
 
 function jobFor(clipId) {
+  if (state.running?.clip === clipId && state.jobs.has(state.running.id)) return state.running;
   for (const job of state.jobs.values()) if (job.clip === clipId) return job;
   return null;
 }
@@ -269,6 +293,7 @@ function adopt(project, { external = false } = {}) {
   if (state.person && !(state.project.cast || []).some((p) => p.id === state.person)) state.person = null;
   if (!binOf(state.bin)) state.bin = null;
   if (!effectOf(state.effect)) state.effect = null;
+  if (state.caption && !captionOf(state.caption)) state.caption = null;
   if (external) {
     undo = [];
     redo = [];
@@ -289,6 +314,14 @@ async function refreshProject(external) {
   const folder = state.folder;
   const project = await api("/project/" + folder);
   if (folder === state.folder && !unsaved() && (project.revision || 0) > (state.project.revision || 0)) adopt(project, { external });
+}
+
+async function acceptProjectUpdate(folder, project) {
+  if (folder !== state.folder) return false;
+  if (unsaved()) await flush();
+  if (folder !== state.folder) return false;
+  if (!unsaved() && project.revision >= state.project.revision) adopt(project);
+  return true;
 }
 
 // Call before a change that undo should be able to reverse.
@@ -557,7 +590,7 @@ function updateTools() {
   $("bridge").disabled = !bridgeable(item, next);
   $("bridgeHold").disabled = !bridgeable(item, next, "hold");
   $("merge").disabled = !(item && next && activeTake(clipOf(next.clip)) && next.start === itemEnd(item));
-  $("remove").disabled = !(state.item || state.gap || state.sound || state.effect);
+  $("remove").disabled = !(state.item || state.gap || state.sound || state.effect || state.caption);
   $("ripple").disabled = !state.item;
   $("closeGap").disabled = !state.gap;
 }
@@ -697,6 +730,12 @@ async function uploadPicture(file) {
   return api("/project/" + state.folder + "/asset", { method: "POST", body: form });
 }
 
+async function uploadAudio(file, folder = state.folder) {
+  const form = new FormData();
+  form.append("file", file);
+  return api("/project/" + folder + "/asset", { method: "POST", body: form });
+}
+
 const FOOTAGE_EXT = /\.(mp4|mov|mkv|webm|avi|m4v|png|jpe?g|webp)$/i;
 const PICTURE_EXT = /\.(png|jpe?g|webp)$/i;
 const AUDIO_EXT = /\.(wav|mp3|flac|ogg|m4a|aac|opus)$/i;
@@ -804,6 +843,124 @@ function setVoice(person, voice) {
   renderAll();
 }
 
+let voiceLabSession = null;
+
+function syncVoiceLabMode() {
+  const clone = $("voiceLabMode").value === "clone";
+  $("voiceLabDesign").hidden = clone;
+  $("voiceLabTraits").required = !clone;
+  $("voiceLabClone").hidden = !clone;
+  $("voiceLabTranscript").required = clone;
+  $("voiceLabReference").required = clone && !voiceLabSession?.hasVoice;
+}
+
+async function openVoiceLab(personId) {
+  if (!state.folder || $("voiceLab").open) return;
+  const person = state.project.cast?.find((row) => row.id === personId);
+  const session = { folder: state.folder, personId: person?.id, hasVoice: Boolean(person?.voice), voice: null };
+  voiceLabSession = session;
+  $("voiceLabForm").reset();
+  $("voiceLabMode").value = person?.voice ? "clone" : "design";
+  $("voiceLabReferenceHint").textContent = person?.voice
+    ? "Leave the file empty to use " + person.name + "'s current voice."
+    : "A clear sample of a few seconds works best.";
+  $("voiceLabPreview").removeAttribute("src");
+  $("voiceLabPreview").hidden = $("voiceLabUse").hidden = true;
+  $("voiceLabUse").textContent = person ? "Use for " + person.name : "Create voice in Cast";
+  $("voiceLabGenerate").disabled = true;
+  $("voiceLabStatus").textContent = "Checking OmniVoice…";
+  syncVoiceLabMode();
+  $("voiceLab").showModal();
+  try {
+    const { available } = await api("/voice-lab");
+    if (voiceLabSession !== session) return;
+    $("voiceLabStatus").textContent = available ? "" : "Install the ComfyUI OmniVoice nodes and model files to generate speech.";
+    $("voiceLabGenerate").disabled = !available;
+  } catch (error) {
+    if (voiceLabSession === session) $("voiceLabStatus").textContent = error.message;
+  }
+}
+
+$("voiceLabMode").addEventListener("change", syncVoiceLabMode);
+$("voiceLabClose").addEventListener("click", () => $("voiceLab").close());
+$("voiceLab").addEventListener("close", () => {
+  $("voiceLabPreview").pause();
+  voiceLabSession = null;
+});
+$("voiceLabForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const session = voiceLabSession;
+  const button = $("voiceLabGenerate");
+  if (!session || button.disabled) return;
+  const current = () => voiceLabSession === session && state.folder === session.folder;
+  const status = $("voiceLabStatus");
+  button.disabled = true;
+  $("voiceLabUse").hidden = true;
+  $("voiceLabPreview").hidden = true;
+  $("voiceLabPreview").pause();
+  session.voice = null;
+  const body = { mode: $("voiceLabMode").value, text: $("voiceLabText").value, client_id: clientId };
+  const endpoint = "/project/" + encodeURIComponent(session.folder) + "/voice-lab";
+  try {
+    await flush();
+    if (!current()) return;
+    if (body.mode === "design") body.instruct = $("voiceLabTraits").value;
+    else {
+      body.transcript = $("voiceLabTranscript").value;
+      const sample = $("voiceLabReference").files[0];
+      if (sample) {
+        if (!isAudioFile(sample)) throw new Error("Choose a supported audio file.");
+        status.textContent = "Uploading reference audio…";
+        body.reference = await uploadPicture(sample);
+      } else body.cast = session.personId;
+    }
+    if (!current()) return;
+    status.textContent = "Queueing speech…";
+    const { job } = await postJson(endpoint, body);
+    void queueUi.refresh();
+    while (current()) {
+      const result = await api(endpoint + "/" + encodeURIComponent(job));
+      if (!current()) return;
+      if (result.state === "done") {
+        session.voice = result.voice;
+        $("voiceLabPreview").src = assetUrl(result.voice);
+        $("voiceLabPreview").hidden = $("voiceLabUse").hidden = false;
+        status.textContent = "Listen to the result and choose whether to use it.";
+        break;
+      }
+      status.textContent = result.state === "queued" ? "Waiting in the render queue…" : "Generating speech…";
+      await new Promise((resolve) => setTimeout(resolve, 1600));
+    }
+  } catch (error) {
+    if (current()) status.textContent = error.message;
+  } finally {
+    if (current()) button.disabled = false;
+  }
+});
+
+$("voiceLabUse").addEventListener("click", () => {
+  const session = voiceLabSession;
+  if (!session?.voice || session.folder !== state.folder) return;
+  const person = state.project.cast?.find((row) => row.id === session.personId);
+  if (session.personId && !person) {
+    $("voiceLabStatus").textContent = "This cast member no longer exists.";
+    return;
+  }
+  $("voiceLab").close();
+  if (person) setVoice(person, session.voice);
+  else {
+    checkpoint();
+    const narrator = { id: uid("p"), name: uniqueCastName("Narrator"), description: "", voice: session.voice };
+    (state.project.cast ||= []).push(narrator);
+    setCollectionOpen("cast", true);
+    state.person = narrator.id;
+    state.clip = state.item = null;
+    save();
+    renderAll();
+  }
+  toast("Voice added to " + (person?.name || "Cast") + ".");
+});
+
 async function grabVoice(person) {
   const item = itemAt(state.playhead);
   const take = activeTake(clipOf(item?.clip));
@@ -900,6 +1057,7 @@ function voiceSection(person) {
     }
   });
   button("Use the clip under the playhead", () => grabVoice(person));
+  button("Voice Lab", () => openVoiceLab(person.id));
   const hint = document.createElement("p");
   hint.className = "hint";
   hint.textContent = person.voice
@@ -3283,6 +3441,7 @@ function selectClip(clipId, itemId = null) {
   state.bin = null;
   state.sound = null;
   state.effect = null;
+  state.caption = null;
   renderCast();
   renderBin();
   renderInspector();
@@ -3510,7 +3669,10 @@ const ICONS = {
   left: '<path d="M14.5 6.5L9 12l5.5 5.5"/>',
   right: '<path d="M9.5 6.5L15 12l-5.5 5.5"/>',
   trash: '<path d="M4.5 7h15"/><path d="M9.5 7V4.8h5V7"/><path d="M6.5 7l.8 11.6a1.6 1.6 0 0 0 1.6 1.4h6.2a1.6 1.6 0 0 0 1.6-1.4L17.5 7"/><path d="M10.2 10.8v5.6M13.8 10.8v5.6"/>',
+  captions: '<rect x="3.5" y="5.5" width="17" height="13" rx="1.5"/><path d="M7 12h4.5M13.5 12H17M7 15.5h7M15.5 15.5H17"/>',
   hybrid: '<rect x="3.5" y="4.5" width="7.5" height="7.5" rx="1.5"/><rect x="13" y="12" width="7.5" height="7.5" rx="1.5"/><path d="M14.5 6.5h4.5v4.5M19 6.5l-5 5M9.5 17.5H5V13M5 17.5l5-5"/>',
+  grade: '<circle cx="12" cy="8.5" r="4.5"/><circle cx="8.5" cy="14.5" r="4.5"/><circle cx="15.5" cy="14.5" r="4.5"/>',
+  director: '<rect x="3.5" y="8" width="17" height="11.5" rx="1.5"/><path d="M3.5 11.5h17M6.5 8l2.5-3.5M12 8l2.5-3.5M17.5 8l2-3"/>',
 };
 
 function icon(name) {
@@ -6120,6 +6282,7 @@ let inspected = "";
 function renderTabs(tabs) {
   const bar = $("inspTabs");
   const focused = bar.contains(document.activeElement);
+  bar.classList.toggle("crowded", tabs.length > 4);
   bar.replaceChildren(...tabs.map(([id, label, count]) => {
     const tab = document.createElement("button");
     tab.type = "button";
@@ -6128,7 +6291,8 @@ function renderTabs(tabs) {
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(state.tab === id));
     tab.tabIndex = state.tab === id ? 0 : -1;
-    const mark = { Shot: "shot", Footage: "shot", Takes: "takes", Timeline: "timeline", Motion: "motion", Project: "project",
+    const mark = { Shot: "shot", Footage: "shot", Takes: "takes", Timeline: "timeline", Motion: "motion",
+      Grade: "grade", Captions: "captions", Director: "director", Project: "project",
       "Cast member": "person", Bin: "project", Sound: "wave", Track: "wave", VFX: "sparkle" }[label];
     if (mark) tab.append(icon(mark));
     const words = document.createElement("span");
@@ -6199,11 +6363,52 @@ function renderInspector() {
   if ($("panelDialog").open) drawPanelDialog();
 }
 
+function gradeTabContext() {
+  const folder = state.folder;
+  return {
+    folder,
+    project: state.project,
+    clientId,
+    get currentFrame() { return Math.max(0, Math.round(here())); },
+    get sourceClipId() { return viewing()?.id || null; },
+    get range() { return boundedRange(state.range, sceneEnd()); },
+    api,
+    postJson,
+    viewUrl,
+    timecode,
+    checkpoint,
+    save,
+    flush,
+    isCurrent: () => folder === state.folder,
+    acceptProject: (project) => acceptProjectUpdate(folder, project),
+    toast,
+    renderInspector,
+    openLightbox(url, title) {
+      const dialog = $("inputReview"), nav = $("inputReviewNav"), preview = $("inputReviewImage");
+      $("inputReviewTitle").textContent = title || "Preview";
+      preview.alt = title || "";
+      preview.src = url;
+      nav.hidden = true;
+      nav.replaceChildren();
+      dialog.onkeydown = null;
+      if (!dialog.open) dialog.showModal();
+    },
+  };
+}
+
 function drawInspector() {
   const panel = $("inspBody");
-  if (audioTrackMode !== null && ["track", "project"].includes(state.tab)) {
-    renderTabs([["track", "Track"], ["project", "Project"]]);
+  const gradeBadge = isGradeActive(state.project.grade) ? "On" : "";
+  const capCount = readCaptions(state.project).cues.length;
+  const projectTabs = [["captions", "Captions", capCount], ["grade", "Grade", gradeBadge],
+    ["director", "Director"], ["project", "Project"]];
+  const isProjectTab = projectTabs.some(([id]) => id === state.tab);
+  if (audioTrackMode !== null && (state.tab === "track" || isProjectTab)) {
+    renderTabs([["track", "Track"], ...projectTabs]);
     if (state.tab === "track") renderAudioTrack(panel, audioTrackMode);
+    else if (state.tab === "captions") renderCaptionsPanel(panel);
+    else if (state.tab === "grade") renderGradeTab(panel, gradeTabContext());
+    else if (state.tab === "director") renderDirectorTab(panel, {});
     else renderScene(panel, true);
     return;
   }
@@ -6211,13 +6416,15 @@ function drawInspector() {
   if (effect) {
     const own = "x" + effect.id;
     if (own !== inspected) {
-      state.tab = "shot";
       inspected = own;
       $("inspector").scrollTop = 0;
     }
-    if (state.tab !== "project") state.tab = "shot";
-    renderTabs([["shot", "VFX"], ["project", "Project"]]);
+    if (!isProjectTab) state.tab = "shot";
+    renderTabs([["shot", "VFX"], ...projectTabs]);
     if (state.tab === "project") renderScene(panel, true);
+    else if (state.tab === "captions") renderCaptionsPanel(panel);
+    else if (state.tab === "grade") renderGradeTab(panel, gradeTabContext());
+    else if (state.tab === "director") renderDirectorTab(panel, {});
     else renderEffect(panel, effect);
     return;
   }
@@ -6236,17 +6443,29 @@ function drawInspector() {
   else if (clip && clip.kind === "footage") tabs.push(["shot", "Footage"], ["takes", "Takes", clip.takes.length]);
   else if (clip) tabs.push(["shot", "Shot"], ["takes", "Takes", clip.takes.length]);
   if (placed) tabs.push(["timeline", "Timeline"]);
-  tabs.push(["motion", "Motion"], ["project", "Project"]);
-  const key = person ? "p" + person.id : clip ? "c" + clip.id : bin ? "b" + bin.id : sound ? "s" + sound.id : "";
+  tabs.push(["motion", "Motion"], ...projectTabs);
+  const key = person ? "p" + person.id : clip ? "c" + clip.id : bin ? "b" + bin.id : sound ? "s" + sound.id : state.caption ? "cap" + state.caption : "";
   if (key !== inspected) {
-    if (key && (state.tab === "project" || (person && state.tab === "motion"))) state.tab = "shot";
+    if (key && !state.caption && (state.tab === "project" || (person && state.tab === "motion"))) state.tab = "shot";
     inspected = key;
     $("inspector").scrollTop = 0;
   }
   if (!tabs.some(([id]) => id === state.tab)) state.tab = tabs[0][0];
   renderTabs(tabs);
+  if (state.tab === "captions") {
+    renderCaptionsPanel(panel);
+    return;
+  }
   if (state.tab === "motion") {
     renderMotionTab(panel, clip);
+    return;
+  }
+  if (state.tab === "grade") {
+    renderGradeTab(panel, gradeTabContext());
+    return;
+  }
+  if (state.tab === "director") {
+    renderDirectorTab(panel, { clip, person, placed });
     return;
   }
   if (state.tab === "project") {
@@ -6462,18 +6681,24 @@ function drawInspector() {
       [...clipModel(clip), ...loras], "model"));
   }
 
-  const seed = field("Seed", clip.seed ?? "", (v) => {
-    clip.seed = v.trim() === "" ? null : Number(v);
-  }, { type: "number", placeholder: "A new one each render" });
-  if (state.tab !== "takes") {
-    // Only the Takes tab lists them.
-  } else if (clip.takes.length) {
-    parts.push(section("Takes", [...versions(clip), seed]));
-  } else {
-    const none = document.createElement("p");
-    none.className = "hint";
-    none.textContent = "No takes yet. Render a draft to make the first one.";
-    parts.push(section("Takes", [none, seed]));
+  if (state.tab === "takes") {
+    const seed = field("Seed", clip.seed ?? "", (v) => {
+      clip.seed = v.trim() === "" ? null : Number(v);
+    }, { type: "number", placeholder: "A new one each render" });
+    const hunt = document.createElement("button");
+    hunt.className = "quiet";
+    hunt.textContent = "Seed Hunt";
+    hunt.disabled = Boolean(job);
+    hunt.title = "Render several drafts of this shot with different seeds";
+    hunt.addEventListener("click", () => openSeedHunt(clip));
+    const rows = clip.takes.length ? versions(clip) : [];
+    if (!rows.length) {
+      const none = document.createElement("p");
+      none.className = "hint";
+      none.textContent = "No takes yet. Render a draft to make the first one.";
+      rows.push(none);
+    }
+    parts.push(section("Takes", [...rows, seed, hunt]));
   }
 
   const foot = document.createElement("div");
@@ -6636,6 +6861,14 @@ function cycleTake(step) {
   toast("Take " + (clip.takes.indexOf(take) + 1) + " of " + clip.takes.length);
 }
 
+function takeAudioEditLabel(take) {
+  const ae = take?.audio_edit;
+  if (!ae) return "";
+  if (ae.mode === "mute") return "audio muted";
+  if (ae.mode === "regenerate") return "redo sound";
+  return "audio edited";
+}
+
 function versions(clip) {
   const takes = document.createElement("div");
   takes.className = "takes";
@@ -6659,16 +6892,36 @@ function versions(clip) {
     img.style.setProperty("--frame", String(shape));
     skim(img, take, "contain");
     const label = document.createElement("span");
-    const editLabel = take.edit?.motion ? ", motion transfer · " : take.edit ? ", prompt edit · " : ", ";
+    const tags = [];
+    if (take.edit?.motion) tags.push("motion transfer");
+    else if (take.edit?.outpaint) tags.push("outpaint");
+    else if (take.edit?.region?.crop_repaint) tags.push("crop repaint");
+    else if (take.edit?.region) tags.push("region edit");
+    else if (take.edit) tags.push("prompt edit");
+    if (take.audio_edit) tags.push(takeAudioEditLabel(take));
+    const editLabel = tags.length ? ", " + tags.join(" · ") + " · " : ", ";
     const qualityLabel = take.quality === "final" && take.final_ranges?.length ? "partial final" : take.quality;
     label.textContent = "Take " + (index + 1) + editLabel + qualityLabel;
     const madeWith = take.models?.profile_title || profileOf(take.models?.profile)?.title;
     const patched = (take.models?.patches || []).map((row) => patchOf(row.node)?.title || row.node);
-    if (take.edit) label.title = take.edit.prompt;
+    const audioTip = take.audio_edit
+      ? (take.audio_edit.mode === "mute"
+          ? "Audio muted"
+          : take.audio_edit.mode === "regenerate"
+            ? "Redo sound" + (take.audio_edit.prompt ? ": " + take.audio_edit.prompt : "")
+            : "Audio replaced" + (take.audio_edit.name ? " with " + take.audio_edit.name : ""))
+        + " · " + timecode(take.audio_edit.in) + " – " + timecode(Math.max(take.audio_edit.in, take.audio_edit.out - 1))
+      : "";
+    if (take.edit && audioTip) label.title = (take.edit.prompt ? take.edit.prompt + " · " : "") + audioTip;
+    else if (take.edit) label.title = take.edit.prompt;
+    else if (audioTip) label.title = audioTip;
     else if (madeWith) label.title = "Made with " + madeWith + (take.models?.steps ? ", " + take.models.steps + " steps, " + take.models.sampler : "")
       + (patched.length ? ", patched with " + patched.join(", ") : "");
     const seed = document.createElement("small");
-    seed.textContent = "Seed " + take.seed;
+    seed.textContent = take.audio_edit
+      ? (take.audio_edit.mode === "mute" ? "Muted " : take.audio_edit.mode === "regenerate" ? "Sound " : "Audio ")
+        + timecode(take.audio_edit.in) + "–" + timecode(Math.max(take.audio_edit.in, take.audio_edit.out - 1))
+      : "Seed " + take.seed;
     button.append(img, label, seed);
     button.addEventListener("click", event => {
       if (event.ctrlKey || event.metaKey) {
@@ -6691,8 +6944,9 @@ function versions(clip) {
     tools.append(element);
     return element;
   };
-  const alternate = clip.takes.find(take => take.id === current.edit?.take)
-    || clip.takes.findLast(take => take.edit?.take === current.id) || clip.takes.findLast(take => take !== current);
+  const alternate = clip.takes.find(take => take.id === current.edit?.take || take.id === current.audio_edit?.take)
+    || clip.takes.findLast(take => take.edit?.take === current.id || take.audio_edit?.take === current.id)
+    || clip.takes.findLast(take => take !== current);
   const compare = button("Compare takes", () => {
     if (comparison) closeComparison();
     else toggleComparison(clip, alternate);
@@ -6701,6 +6955,7 @@ function versions(clip) {
   compare.dataset.compareToggle = "";
   compare.setAttribute("aria-pressed", String(Boolean(comparison)));
   button("Edit with prompt", () => openPromptEdit(clip), Boolean(jobFor(clip.id)));
+  button("Edit audio", () => openAudioEdit(clip), !current, "", "Replace or mute audio on the selected take as a new alternate take");
   const motionOff = motionUnavailable(clip);
   button("Motion transfer", () => openMotionTransfer(clip), Boolean(motionOff), "", motionOff);
   if (clip.kind !== "footage") {
@@ -6759,7 +7014,41 @@ function takeParamSections(clip, take) {
     take.finished ? { key: "finished", label: "Finished from", value: "Take " + ((clip.takes.findIndex((t) => t.id === take.finished) + 1) || take.finished) } : null,
     take.upscaler ? { key: "upscaler_name", label: "Video upscaler", value: take.upscaler + (take.detail !== undefined ? " (detail " + take.detail + ")" : "") } : null,
     m.video_upscaler ? { key: "video_upscaler", label: "Upscaler model", value: m.video_upscaler } : null,
-    take.edit ? { key: "edit", label: "Edit", value: (take.edit.motion ? "Motion transfer" : "Prompt edit") + (take.edit.prompt ? " · " + take.edit.prompt : "") } : null,
+    take.audio_edit ? {
+      key: "audio_edit",
+      label: "Audio edit",
+      value: (take.audio_edit.mode === "mute"
+        ? "Mute"
+        : take.audio_edit.mode === "regenerate"
+          ? "Redo sound" + (take.audio_edit.prompt ? " (" + take.audio_edit.prompt + ")" : "")
+          : "Replace" + (take.audio_edit.name ? " (" + take.audio_edit.name + ")" : ""))
+        + " · " + timecode(take.audio_edit.in) + " – " + timecode(Math.max(take.audio_edit.in, take.audio_edit.out - 1))
+        + (take.audio_edit.seed !== undefined && take.audio_edit.seed !== null ? " · Seed " + take.audio_edit.seed : "")
+        + (take.audio_edit.take ? " (from Take " + ((clip.takes.findIndex((t) => t.id === take.audio_edit.take) + 1) || take.audio_edit.take) + ")" : ""),
+    } : null,
+    take.edit ? {
+      key: "edit",
+      label: "Edit",
+      value: (take.edit.motion ? "Motion transfer"
+        : take.edit.outpaint ? "Canvas outpaint"
+        : take.edit.region?.crop_repaint ? "Close-up crop repaint"
+        : take.edit.region ? "Region mask edit"
+        : "Prompt edit")
+        + (take.edit.prompt ? " · " + take.edit.prompt : ""),
+    } : null,
+    take.edit?.region ? {
+      key: "edit_region",
+      label: "Edit mask",
+      value: (() => {
+        const px = regionToPixels(take.edit.region, takeShape(take));
+        return `${px.w} × ${px.h} px at (${px.x}, ${px.y}), feather ${take.edit.region.feather ?? DEFAULT_FEATHER_PX} px`;
+      })(),
+    } : null,
+    take.edit?.outpaint ? {
+      key: "edit_outpaint",
+      label: "Outpaint margins",
+      value: `L ${Math.round((take.edit.outpaint.left || 0) * 100)}% · R ${Math.round((take.edit.outpaint.right || 0) * 100)}% · T ${Math.round((take.edit.outpaint.top || 0) * 100)}% · B ${Math.round((take.edit.outpaint.bottom || 0) * 100)}%`,
+    } : null,
   ];
   push("Render", renderRows);
 
@@ -6956,6 +7245,7 @@ function takeSummaryStrip(clip, current, comparison) {
     if (patchCount) addChip(patchCount + (patchCount === 1 ? " patch" : " patches"));
     const refmodCount = (m.refmods || []).length;
     if (refmodCount) addChip(refmodCount + (refmodCount === 1 ? " RefMod" : " RefMods"));
+    if (current.audio_edit) addChip(current.audio_edit.mode === "mute" ? "Audio muted" : current.audio_edit.mode === "regenerate" ? "Redo sound" : "Audio replaced", "accent");
     if (!chips.childElementCount) addChip(current.quality ? current.quality + " · Seed " + current.seed : "No recorded parameters");
     body.append(chips);
     action.textContent = "Details…";
@@ -7286,7 +7576,8 @@ function openTakeManager(clip) {
       image.alt = "";
       row.append(image);
     }
-    row.append("Take " + (index + 1) + " · " + take.quality + (take.id === active ? " · Active" : ""));
+    const audioTag = take.audio_edit ? " · " + (take.audio_edit.mode === "mute" ? "Audio muted" : take.audio_edit.mode === "regenerate" ? "Redo sound" : "Audio edited") : "";
+    row.append("Take " + (index + 1) + " · " + take.quality + audioTag + (take.id === active ? " · Active" : ""));
     list.append(row);
   }
   $("takeManagerClose").onclick = () => dialog.close();
@@ -9010,7 +9301,7 @@ function layoutSoundLanes(count) {
       lane.dataset.lane = n;
       content.insertBefore(lane, $("playhead"));
     }
-    const rows = count ? "28px 28px 34px minmax(56px, 2fr) minmax(36px, 1fr)" + " 42px".repeat(count) : "";
+    const rows = count ? "28px 28px 34px 30px minmax(56px, 2fr) minmax(36px, 1fr)" + " 42px".repeat(count) : "";
     heads.style.gridTemplateRows = rows;
     content.style.gridTemplateRows = rows;
     // The timeline grows by its extra lanes, so the picture lane keeps its height.
@@ -9431,6 +9722,66 @@ async function addSound() {
   await addSoundFiles([file], state.playhead);
 }
 
+let lyricCutTarget = null;
+
+function openLyricCut(sound) {
+  if ($("lyricCut").open || $("lyricCutGo").disabled) return;
+  lyricCutTarget = { folder: state.folder, sound: sound.id };
+  $("lyricCutForm").reset();
+  $("lyricCutSound").textContent = sound.name;
+  $("lyricCutStatus").textContent = "";
+  $("lyricCut").showModal();
+}
+
+$("lyricCutClose").addEventListener("click", () => $("lyricCut").close());
+$("lyricCutFile").addEventListener("change", async () => {
+  const file = $("lyricCutFile").files[0];
+  if (!file) return;
+  const target = lyricCutTarget;
+  try {
+    if (file.size > 800000) throw new Error("Choose a smaller LRC file.");
+    const text = await file.text();
+    if (target === lyricCutTarget) $("lyricCutText").value = text;
+  } catch (error) {
+    if (target === lyricCutTarget) $("lyricCutStatus").textContent = error.message;
+  }
+});
+
+$("lyricCutForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const button = $("lyricCutGo");
+  if (!lyricCutTarget || button.disabled) return;
+  const { folder, sound } = lyricCutTarget;
+  const status = $("lyricCutStatus");
+  const lrc = $("lyricCutText").value;
+  button.disabled = true;
+  status.textContent = "Finding lyric cuts…";
+  try {
+    await flush();
+    if (folder !== state.folder) return;
+    const path = "/project/" + encodeURIComponent(folder);
+    const { results: [{ cuts, skipped }] } = await postJson(path + "/ops", {
+      revision: state.project.revision, client: clientId, ops: [{ op: "cut_to_lyrics", sound, lrc }],
+    });
+    const extra = skipped ? " " + skipped + (skipped === 1 ? " cue was skipped." : " cues were skipped.") : "";
+    if (folder !== state.folder) return;
+    if (!cuts.length) {
+      status.textContent = "No new cuts within the rendered picture." + extra;
+      return;
+    }
+    checkpoint();
+    const project = await api(path);
+    if (folder !== state.folder) return;
+    if (!unsaved() && project.revision >= state.project.revision) adopt(project);
+    $("lyricCut").close();
+    toast("Added " + cuts.length + (cuts.length === 1 ? " lyric cut." : " lyric cuts.") + extra, false, undoAction);
+  } catch (error) {
+    if (folder === state.folder) status.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
 function renderSoundPanel(panel, sound) {
   const live = () => soundOf(sound.id) || {};
   const head = document.createElement("div");
@@ -9466,10 +9817,15 @@ function renderSoundPanel(panel, sound) {
   const hint = document.createElement("p");
   hint.className = "hint";
   hint.textContent = "Drag the sound to move it, or drag an end to trim it.";
+  const lyrics = document.createElement("button");
+  lyrics.className = "quiet";
+  lyrics.textContent = "Cut to lyrics";
+  lyrics.addEventListener("click", () => openLyricCut(sound));
   panel.replaceChildren(head, section("Sound", [
     volume,
     strengthSlider("Sound volume", sound.name + " volume", typeof sound.gain === "number" ? sound.gain : 1, [0, 2], 1, (v) => (live().gain = v)),
     lane,
+    lyrics,
     hint,
   ]), soundEnvelopePanel(sound));
 }
@@ -10027,6 +10383,7 @@ function renderTimeline() {
   $("laneV").replaceChildren(...blocks);
   $("laneA").replaceChildren(...waves);
   renderEffects();
+  renderCaptionLane();
   renderStyleMarkers();
   showRange();
   renderSounds();
@@ -10208,6 +10565,7 @@ function renderChecks() {
   chip.textContent = parts.length ? parts.join(", ") + (checked() ? "" : ", checking") : checked() ? "Checks clear" : "Checking";
   chip.title = found.length ? "What the checks found in this cut" : "Cuts, their sound and movement, bridges, soft clips, drift and takes that stop moving are checked as clips render";
   $("checksSummary").textContent = found.length ? found.length + " found" : "";
+  if (state.tab === "director") refreshDirectorChecks(found);
   if (!$("checksPanel").matches(":popover-open")) return;
   $("checksList").replaceChildren(...(found.length ? found.map(checkRow) : [Object.assign(document.createElement("p"), {
     className: "checks-empty", textContent: checked() ? "Nothing to look at. Every rendered cut scores well and no take stops, drifts or goes soft." : "The cut is still being measured." })]));
@@ -10231,7 +10589,7 @@ function checkRow(f) {
   when.textContent = timecode(f.frame);
   row.append(badge, text, when);
   row.addEventListener("click", () => {
-    $("checksPanel").hidePopover();
+    if ($("checksPanel")?.matches(":popover-open")) $("checksPanel").hidePopover();
     f.act();
   });
   return row;
@@ -10389,6 +10747,7 @@ function touchEffect(effect) {
 function selectEffect(id) {
   setSource(null);
   state.effect = id;
+  state.caption = null;
   state.clip = null;
   state.item = null;
   state.gap = null;
@@ -10521,6 +10880,813 @@ function renderEffects() {
   }
   $("laneX").replaceChildren(...blocks);
   showEffectProgress();
+}
+
+/* Captions: timeline lane, live viewer overlay, SRT import/export, optional local Whisper, and style editor. */
+
+const captionUi = {
+  status: null,
+  loadingStatus: false,
+  generating: false,
+  model: "base",
+  language: "",
+  scope: "all",
+  importMode: "replace",
+  fontFamily: "",
+  fontUrl: "",
+};
+
+function captionOf(id) {
+  if (!id || !state.project) return null;
+  return readCaptions(state.project).cues.find((c) => c.id === id) || null;
+}
+
+function selectCaption(id, { focusText = false, jump = false } = {}) {
+  setSource(null);
+  audioTrackMode = null;
+  state.caption = id;
+  state.effect = null;
+  state.clip = null;
+  state.item = null;
+  state.gap = null;
+  state.person = null;
+  state.bin = null;
+  state.sound = null;
+  state.tab = "captions";
+  const cue = captionOf(id);
+  if (jump && cue) seek(cue.start);
+  renderAll();
+  if (workspacePanels[0]?.offsetWidth) showWorkspacePanel("inspector");
+  if (focusText) {
+    const area = $("inspBody").querySelector('[data-key="caption-text"]');
+    if (area) { area.focus(); area.select(); }
+  }
+}
+
+function openCaptionsTab() {
+  audioTrackMode = null;
+  state.effect = null;
+  state.tab = "captions";
+  renderInspector();
+  if (workspacePanels[0]?.offsetWidth) showWorkspacePanel("inspector");
+  refreshCaptionStatus();
+}
+
+function addCaptionAt(frame = Math.round(state.playhead)) {
+  checkpoint();
+  const cap = ensureCaptions(state.project);
+  const start = Math.max(0, Math.round(Number(frame) || 0));
+  const end = start + 2 * FPS;
+  const cue = { id: "cap_" + Math.random().toString(16).slice(2, 10), start, end, text: "New caption" };
+  cap.cues.push(cue);
+  sortCues(cap.cues);
+  save();
+  selectCaption(cue.id, { focusText: true });
+}
+
+function removeCaption(id) {
+  const cap = state.project?.captions;
+  if (!cap || !Array.isArray(cap.cues) || !cap.cues.some((c) => c.id === id)) return;
+  checkpoint();
+  cap.cues = cap.cues.filter((c) => c.id !== id);
+  if (state.caption === id) state.caption = null;
+  save();
+  renderAll();
+}
+
+async function refreshCaptionStatus(force = false) {
+  if (captionUi.loadingStatus || (captionUi.status && !force)) return;
+  captionUi.loadingStatus = true;
+  try {
+    captionUi.status = await api("/captions/status");
+  } catch (_) {
+    // Keep UI functional even if status check fails transiently.
+  } finally {
+    captionUi.loadingStatus = false;
+    if (state.tab === "captions") renderInspector();
+  }
+}
+
+function renderCaptionLane() {
+  const lane = $("laneCap");
+  if (!lane || !state.project) return;
+  const cap = readCaptions(state.project);
+  lane.classList.toggle("muted", !cap.enabled);
+  const blocks = [];
+  for (const cue of cap.cues) {
+    const block = document.createElement("div");
+    block.className = "cap-block" + (cue.id === state.caption ? " on" : "");
+    block.dataset.caption = cue.id;
+    block.style.left = px(cue.start) + "px";
+    block.style.width = Math.max(10, px(cue.end - cue.start)) + "px";
+    block.tabIndex = 0;
+    block.setAttribute("role", "button");
+    const snippet = cue.text.replace(/\s+/g, " ").trim();
+    block.setAttribute("aria-label", `Caption "${snippet}", ${timecode(cue.start)} to ${timecode(cue.end)}`);
+    block.title = `${timecode(cue.start)} – ${timecode(cue.end)}\n${cue.text}`;
+    const name = document.createElement("div");
+    name.className = "name";
+    name.textContent = snippet;
+    block.append(name);
+    for (const side of ["l", "r"]) {
+      const edge = document.createElement("div");
+      edge.className = "edge " + side;
+      block.append(edge);
+    }
+    block.addEventListener("keydown", (event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      event.stopPropagation();
+      selectCaption(cue.id, { jump: true });
+    });
+    block.addEventListener("dblclick", (event) => {
+      event.stopPropagation();
+      selectCaption(cue.id, { focusText: true, jump: true });
+    });
+    block.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const edge = event.target.classList.contains("l") ? "l" : event.target.classList.contains("r") ? "r" : null;
+      if (state.caption !== cue.id || state.tab !== "captions") selectCaption(cue.id);
+      const live = captionOf(cue.id);
+      if (!live) return;
+      const origin = { x: event.clientX, start: live.start, end: live.end };
+      let changed = false;
+      const move = (ev) => {
+        const delta = Math.round((ev.clientX - origin.x) / state.zoom);
+        if (delta !== 0 && !changed) {
+          checkpoint();
+          changed = true;
+        }
+        if (edge === "l") {
+          const nextStart = Math.max(0, Math.min(origin.end - 1, origin.start + delta));
+          live.start = nextStart;
+        } else if (edge === "r") {
+          live.end = Math.max(origin.start + 1, origin.end + delta);
+        } else {
+          const shift = Math.max(-origin.start, delta);
+          live.start = origin.start + shift;
+          live.end = origin.end + shift;
+        }
+        const el = lane.querySelector('.cap-block[data-caption="' + CSS.escape(live.id) + '"]');
+        if (el) {
+          el.style.left = px(live.start) + "px";
+          el.style.width = Math.max(10, px(live.end - live.start)) + "px";
+        }
+        previewCaption();
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", move);
+        window.removeEventListener("pointerup", up);
+        if (changed) {
+          sortCues(ensureCaptions(state.project).cues);
+          save();
+          renderAll();
+        }
+      };
+      window.addEventListener("pointermove", move);
+      window.addEventListener("pointerup", up);
+    });
+    blocks.push(block);
+  }
+  lane.replaceChildren(...blocks);
+}
+
+function previewCaption() {
+  const host = $("captionOverlay");
+  if (!host || !state.project) return;
+  if (viewing()) {
+    host.hidden = true;
+    return;
+  }
+  const cap = readCaptions(state.project);
+  const end = sceneEnd();
+  const frame = end && state.playhead >= end ? end - 1 : state.playhead;
+  const active = activeCuesAt(cap, frame);
+  if (!active.length) {
+    host.hidden = true;
+    return;
+  }
+  const fontAsset = cap.style?.font;
+  const fontUrl = fontAsset?.file && fontAsset?.subfolder ? viewUrl(fontAsset.file, fontAsset.subfolder) : "";
+  if (fontUrl !== captionUi.fontUrl) {
+    captionUi.fontUrl = fontUrl;
+    captionUi.fontFamily = "";
+    if (fontUrl) {
+      loadCaptionFont(fontAsset, viewUrl).then((family) => {
+        if (captionUi.fontUrl === fontUrl && family) {
+          captionUi.fontFamily = family;
+          previewCaption();
+        }
+      });
+    }
+  }
+  host.hidden = false;
+  const rect = host.getBoundingClientRect();
+  const stageW = rect.width || $("screenStage")?.clientWidth || 640;
+  const stageH = rect.height || $("screenStage")?.clientHeight || 360;
+  const computed = overlayStylesFor(cap.style, stageW, stageH, captionUi.fontFamily);
+  Object.assign(host.style, computed.container);
+  let card = host.firstElementChild;
+  if (!card) {
+    card = document.createElement("div");
+    card.className = "caption-card";
+    host.append(card);
+  }
+  Object.assign(card.style, computed.card);
+  const text = active.map((cue) => cue.text).join("\n");
+  if (card.textContent !== text) card.textContent = text;
+}
+
+async function importSrtFile(file) {
+  const folder = state.folder;
+  if (!file || !folder) return;
+  const form = new FormData();
+  form.append("file", file);
+  form.append("mode", captionUi.importMode || "replace");
+  form.append("client", clientId);
+  try {
+    await flush();
+    if (folder !== state.folder) return;
+    const res = await fetch("/h3take/api/project/" + folder + "/captions/import?client=" + encodeURIComponent(clientId), {
+      method: "POST",
+      body: form,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "Could not import SRT");
+    if (!await acceptProjectUpdate(folder, body.project)) return;
+    state.tab = "captions";
+    state.caption = readCaptions(state.project).cues[0]?.id || null;
+    renderAll();
+    toast(`Imported ${body.count} caption${body.count === 1 ? "" : "s"}.`);
+  } catch (error) {
+    if (folder === state.folder) toast(error.message, true);
+  }
+}
+
+async function uploadCaptionFontFile(file) {
+  const folder = state.folder;
+  if (!file || !folder) return;
+  const form = new FormData();
+  form.append("file", file);
+  try {
+    await flush();
+    if (folder !== state.folder) return;
+    const res = await fetch("/h3take/api/project/" + folder + "/captions/font?client=" + encodeURIComponent(clientId), {
+      method: "POST",
+      body: form,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(body.error || "Could not upload font");
+    if (!await acceptProjectUpdate(folder, body.project)) return;
+    state.tab = "captions";
+    renderAll();
+    toast("Caption font set to " + (body.font?.name || body.font?.file) + ".");
+  } catch (error) {
+    if (folder === state.folder) toast(error.message, true);
+  }
+}
+
+async function runCaptionWhisperGenerate() {
+  const folder = state.folder;
+  if (captionUi.generating || !folder) return;
+  const range = boundedRange(state.range, sceneEnd());
+  const useRange = Boolean(range && captionUi.scope === "range");
+  captionUi.generating = true;
+  renderInspector();
+  try {
+    await flush();
+    if (folder !== state.folder) return;
+    const body = await postJson("/project/" + folder + "/captions/generate?client=" + encodeURIComponent(clientId), {
+      model: captionUi.model || "base",
+      language: captionUi.language.trim(),
+      replace: true,
+      base_revision: state.project?.revision ?? 0,
+      client: clientId,
+      ...(useRange ? { range: { from: range.a, to: range.b } } : {}),
+    });
+    if (!await acceptProjectUpdate(folder, body.project)) return;
+    state.tab = "captions";
+    state.caption = readCaptions(state.project).cues[0]?.id || null;
+    renderAll();
+    toast(`Generated ${body.added} caption${body.added === 1 ? "" : "s"} with ${body.backend} (${body.model}).`);
+  } catch (error) {
+    if (folder === state.folder) toast(error.message, true);
+  } finally {
+    captionUi.generating = false;
+    if (state.tab === "captions") renderInspector();
+  }
+}
+
+function downloadSrt(useRange = false) {
+  if (!state.folder) return;
+  const range = useRange ? boundedRange(state.range, sceneEnd()) : null;
+  const qs = range ? `?from=${range.a}&to=${range.b}` : "";
+  const link = document.createElement("a");
+  link.href = `/h3take/api/project/${encodeURIComponent(state.folder)}/captions/export.srt${qs}`;
+  link.download = `${state.folder}${range ? "_" + range.a + "-" + range.b : ""}.srt`;
+  document.body.append(link);
+  link.click();
+  link.remove();
+}
+
+function renderCaptionsPanel(panel) {
+  if (!captionUi.status && !captionUi.loadingStatus) refreshCaptionStatus();
+  const cap = readCaptions(state.project);
+  const cues = cap.cues;
+  const selected = captionOf(state.caption);
+  const range = boundedRange(state.range, sceneEnd());
+
+  const frag = document.createDocumentFragment();
+
+  // Top toggles section
+  const top = document.createElement("div");
+  top.className = "section";
+  const heading = document.createElement("h3");
+  heading.textContent = "Timeline captions";
+  top.append(heading);
+
+  const mkCheck = (labelText, checked, onChange) => {
+    const label = document.createElement("label");
+    label.className = "check";
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    input.addEventListener("change", () => onChange(input.checked));
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    label.append(input, span);
+    return label;
+  };
+  top.append(
+    mkCheck("Enable captions", cap.enabled, (on) => {
+      checkpoint();
+      ensureCaptions(state.project).enabled = on;
+      save();
+      renderCaptionLane();
+      previewCaption();
+    }),
+    mkCheck("Burn captions into video export by default", cap.burn_in, (on) => {
+      checkpoint();
+      ensureCaptions(state.project).burn_in = on;
+      save();
+    }),
+  );
+
+  // SRT import / export + add cue actions
+  const ioActions = document.createElement("div");
+  ioActions.className = "cap-actions";
+  const addBtn = document.createElement("button");
+  addBtn.type = "button";
+  addBtn.className = "primary";
+  addBtn.textContent = "Add at playhead";
+  addBtn.addEventListener("click", () => addCaptionAt(Math.round(state.playhead)));
+
+  const importButton = (label, mode) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "quiet";
+    button.textContent = label;
+    button.addEventListener("click", () => {
+      captionUi.importMode = mode;
+      $("srtFile").value = "";
+      $("srtFile").click();
+    });
+    return button;
+  };
+
+  const exportBtn = document.createElement("button");
+  exportBtn.type = "button";
+  exportBtn.className = "quiet";
+  exportBtn.textContent = "Export SRT";
+  exportBtn.disabled = !cues.length;
+  exportBtn.addEventListener("click", async () => {
+    await flush();
+    downloadSrt(false);
+  });
+
+  ioActions.append(addBtn, importButton("Import SRT…", "merge"));
+  if (cues.length) ioActions.append(importButton("Replace from SRT…", "replace"));
+  ioActions.append(exportBtn);
+  if (range && cues.length) {
+    const exportRangeBtn = document.createElement("button");
+    exportRangeBtn.type = "button";
+    exportRangeBtn.className = "quiet";
+    exportRangeBtn.textContent = "Export range SRT";
+    exportRangeBtn.title = `Export captions inside ${timecode(range.a)} – ${timecode(range.b - 1)} rebased to 00:00:00,000`;
+    exportRangeBtn.addEventListener("click", async () => {
+      await flush();
+      downloadSrt(true);
+    });
+    ioActions.append(exportRangeBtn);
+  }
+  top.append(ioActions);
+  frag.append(top);
+
+  // Optional local Whisper generation section
+  const whisperSec = document.createElement("div");
+  whisperSec.className = "section";
+  const wTitle = document.createElement("h3");
+  wTitle.textContent = "Generate from cut audio (local Whisper)";
+  whisperSec.append(wTitle);
+
+  const wBox = document.createElement("div");
+  wBox.className = "cap-whisper-box";
+  const whisper = captionUi.status?.whisper;
+  if (!whisper) {
+    const p = document.createElement("p");
+    p.className = "cap-whisper-hint";
+    p.textContent = "Checking optional local Whisper installation…";
+    wBox.append(p);
+  } else if (!whisper.available) {
+    const p = document.createElement("p");
+    p.className = "cap-whisper-hint";
+    p.textContent = "Local Whisper is optional and not currently installed. Clicking Transcribe can download stock Whisper weights on the first run.";
+    const code = document.createElement("pre");
+    code.className = "cap-whisper-code";
+    code.textContent = "pip install faster-whisper\n# or\npip install openai-whisper";
+    const row = document.createElement("div");
+    row.className = "cap-actions";
+    const recheck = document.createElement("button");
+    recheck.type = "button";
+    recheck.className = "quiet small";
+    recheck.textContent = "Check again";
+    recheck.addEventListener("click", () => refreshCaptionStatus(true));
+    row.append(recheck);
+    wBox.append(p, code, row);
+  } else {
+    const info = document.createElement("p");
+    info.className = "cap-whisper-hint";
+    info.textContent = `Ready with ${whisper.backend} (${whisper.device}). Clicking Transcribe can download stock Whisper weights on the first run.`;
+    wBox.append(info);
+
+    const modelChoice = document.createElement("label");
+    modelChoice.className = "choice";
+    const mSpan = document.createElement("span");
+    mSpan.textContent = "Model";
+    const mSel = document.createElement("select");
+    for (const m of whisper.models || ["tiny", "base", "small", "medium", "large-v3"]) {
+      const opt = document.createElement("option");
+      opt.value = m;
+      opt.textContent = m;
+      mSel.append(opt);
+    }
+    mSel.value = captionUi.model || whisper.default_model || "base";
+    mSel.addEventListener("change", () => { captionUi.model = mSel.value; });
+    modelChoice.append(mSpan, mSel);
+
+    const langField = document.createElement("label");
+    langField.className = "field";
+    const lSpan = document.createElement("span");
+    lSpan.textContent = "Language (optional)";
+    const lInput = document.createElement("input");
+    lInput.type = "text";
+    lInput.placeholder = "Auto-detect (e.g. en, ja, es)";
+    lInput.value = captionUi.language;
+    lInput.dataset.key = "caption-whisper-lang";
+    lInput.addEventListener("input", () => { captionUi.language = lInput.value; });
+    langField.append(lSpan, lInput);
+
+    wBox.append(modelChoice, langField);
+
+    if (range) {
+      const scopeChoice = document.createElement("label");
+      scopeChoice.className = "choice";
+      const sSpan = document.createElement("span");
+      sSpan.textContent = "Scope";
+      const sSel = document.createElement("select");
+      const optAll = document.createElement("option");
+      optAll.value = "all";
+      optAll.textContent = "Whole timeline";
+      const optRange = document.createElement("option");
+      optRange.value = "range";
+      optRange.textContent = `Marked range (${timecode(range.a)} – ${timecode(range.b - 1)})`;
+      sSel.append(optAll, optRange);
+      sSel.value = captionUi.scope;
+      sSel.addEventListener("change", () => { captionUi.scope = sSel.value; });
+      scopeChoice.append(sSpan, sSel);
+      wBox.append(scopeChoice);
+    }
+
+    const genBtn = document.createElement("button");
+    genBtn.type = "button";
+    genBtn.className = "primary";
+    genBtn.disabled = captionUi.generating;
+    genBtn.textContent = captionUi.generating ? "Transcribing cut audio…" : "Transcribe";
+    genBtn.addEventListener("click", runCaptionWhisperGenerate);
+    wBox.append(genBtn);
+  }
+  whisperSec.append(wBox);
+  frag.append(whisperSec);
+
+  // Style & custom font section
+  const styleSec = document.createElement("div");
+  styleSec.className = "section";
+  const stHead = document.createElement("h3");
+  stHead.textContent = "Style & font";
+  styleSec.append(stHead);
+
+  const presetChoice = document.createElement("label");
+  presetChoice.className = "choice";
+  const pSpan = document.createElement("span");
+  pSpan.textContent = "Preset";
+  const pSel = document.createElement("select");
+  for (const preset of Object.values(CAPTION_PRESETS)) {
+    const opt = document.createElement("option");
+    opt.value = preset.id;
+    opt.textContent = preset.label;
+    pSel.append(opt);
+  }
+  pSel.value = cap.style.preset;
+  pSel.addEventListener("change", () => {
+    checkpoint();
+    ensureCaptions(state.project).style.preset = pSel.value;
+    save();
+    previewCaption();
+    renderInspector();
+  });
+  presetChoice.append(pSpan, pSel);
+  styleSec.append(presetChoice);
+
+  const posChoice = document.createElement("label");
+  posChoice.className = "choice";
+  const posSpan = document.createElement("span");
+  posSpan.textContent = "Position";
+  const posSel = document.createElement("select");
+  for (const [val, label] of CAPTION_POSITIONS) {
+    const opt = document.createElement("option");
+    opt.value = val;
+    opt.textContent = label;
+    posSel.append(opt);
+  }
+  posSel.value = cap.style.position;
+  posSel.addEventListener("change", () => {
+    checkpoint();
+    ensureCaptions(state.project).style.position = posSel.value;
+    save();
+    previewCaption();
+  });
+  posChoice.append(posSpan, posSel);
+  styleSec.append(posChoice);
+
+  const mkSlider = (labelText, value, min, max, step, fmt, onChange) => {
+    const row = document.createElement("label");
+    row.className = "cap-slider";
+    const span = document.createElement("span");
+    span.textContent = labelText;
+    const input = document.createElement("input");
+    input.type = "range";
+    input.min = String(min);
+    input.max = String(max);
+    input.step = String(step);
+    input.value = String(value);
+    const out = document.createElement("output");
+    out.textContent = fmt(value);
+    let started = false;
+    input.addEventListener("input", () => {
+      if (!started) { checkpoint(); started = true; }
+      const v = Number(input.value);
+      out.textContent = fmt(v);
+      onChange(v);
+      previewCaption();
+    });
+    input.addEventListener("change", () => {
+      started = false;
+      save();
+    });
+    row.append(span, input, out);
+    return row;
+  };
+  styleSec.append(
+    mkSlider("Size", cap.style.size, 0.5, 2.0, 0.05, (v) => Math.round(v * 100) + "%", (v) => {
+      ensureCaptions(state.project).style.size = Math.round(v * 100) / 100;
+    }),
+    mkSlider("Margin", cap.style.margin, 0.02, 0.25, 0.01, (v) => Math.round(v * 100) + "%", (v) => {
+      ensureCaptions(state.project).style.margin = Math.round(v * 1000) / 1000;
+    }),
+  );
+
+  const fontRow = document.createElement("div");
+  fontRow.className = "cap-font-row";
+  const fontName = document.createElement("span");
+  fontName.className = "cap-font-name";
+  fontName.textContent = cap.style.font ? `Font: ${cap.style.font.name || cap.style.font.file}` : "Font: Preset default";
+  fontName.title = fontName.textContent;
+  const uploadFontBtn = document.createElement("button");
+  uploadFontBtn.type = "button";
+  uploadFontBtn.className = "quiet small";
+  uploadFontBtn.textContent = "Custom font…";
+  uploadFontBtn.title = "Upload a .ttf or .otf font stored inside this project and its archives";
+  uploadFontBtn.addEventListener("click", () => {
+    $("captionFontFile").value = "";
+    $("captionFontFile").click();
+  });
+  fontRow.append(fontName, uploadFontBtn);
+  if (cap.style.font) {
+    const clearFontBtn = document.createElement("button");
+    clearFontBtn.type = "button";
+    clearFontBtn.className = "quiet small";
+    clearFontBtn.textContent = "Reset";
+    clearFontBtn.addEventListener("click", () => {
+      checkpoint();
+      ensureCaptions(state.project).style.font = null;
+      save();
+      previewCaption();
+      renderInspector();
+    });
+    fontRow.append(clearFontBtn);
+  }
+  styleSec.append(fontRow);
+  frag.append(styleSec);
+
+  // Selected cue editor
+  if (selected) {
+    const edSec = document.createElement("div");
+    edSec.className = "section";
+    const edHead = document.createElement("h3");
+    edHead.textContent = "Selected caption";
+    edSec.append(edHead);
+
+    const ed = document.createElement("div");
+    ed.className = "cap-editor";
+    const textField = document.createElement("label");
+    textField.className = "field";
+    const tSpan = document.createElement("span");
+    tSpan.textContent = "Text";
+    const textarea = document.createElement("textarea");
+    textarea.rows = 3;
+    textarea.maxLength = 1000;
+    textarea.value = selected.text;
+    textarea.dataset.key = "caption-text";
+    let textCheckpointed = false;
+    textarea.addEventListener("input", () => {
+      if (!textCheckpointed) { checkpoint(); textCheckpointed = true; }
+      const live = captionOf(selected.id);
+      if (!live) return;
+      live.text = textarea.value;
+      renderCaptionLane();
+      previewCaption();
+      save();
+    });
+    textarea.addEventListener("blur", () => {
+      textCheckpointed = false;
+      const live = captionOf(selected.id);
+      if (live && !live.text.trim()) {
+        live.text = "New caption";
+        textarea.value = live.text;
+        save();
+        renderAll();
+      }
+    });
+    textField.append(tSpan, textarea);
+    ed.append(textField);
+
+    const timing = document.createElement("div");
+    timing.className = "cap-timing";
+
+    const mkFrameField = (labelText, value, key, onCommit, onPlayhead) => {
+      const cell = document.createElement("div");
+      cell.className = "cap-timing-cell";
+      const lbl = document.createElement("span");
+      lbl.className = "hint";
+      lbl.textContent = `${labelText} (${timecode(value)})`;
+      const row = document.createElement("div");
+      row.className = "cap-timing-row";
+      const inp = document.createElement("input");
+      inp.type = "number";
+      inp.min = "0";
+      inp.step = "1";
+      inp.value = String(value);
+      inp.dataset.key = key;
+      inp.addEventListener("change", () => onCommit(Number(inp.value)));
+      const hereBtn = document.createElement("button");
+      hereBtn.type = "button";
+      hereBtn.className = "quiet small";
+      hereBtn.textContent = "Here";
+      hereBtn.title = `Set ${labelText.toLowerCase()} to playhead`;
+      hereBtn.addEventListener("click", onPlayhead);
+      row.append(inp, hereBtn);
+      cell.append(lbl, row);
+      return cell;
+    };
+
+    timing.append(
+      mkFrameField("Start frame", selected.start, "caption-start", (val) => {
+        const live = captionOf(selected.id);
+        if (!live) return;
+        checkpoint();
+        const [s, e] = clampCueTiming(val, Math.max(live.end, val + 1));
+        live.start = s;
+        live.end = e;
+        sortCues(ensureCaptions(state.project).cues);
+        save();
+        renderAll();
+      }, () => {
+        const live = captionOf(selected.id);
+        if (!live) return;
+        const p = Math.max(0, Math.round(state.playhead));
+        checkpoint();
+        const [s, e] = clampCueTiming(p, Math.max(live.end, p + 1));
+        live.start = s;
+        live.end = e;
+        sortCues(ensureCaptions(state.project).cues);
+        save();
+        renderAll();
+      }),
+      mkFrameField("End frame", selected.end, "caption-end", (val) => {
+        const live = captionOf(selected.id);
+        if (!live) return;
+        checkpoint();
+        const [s, e] = clampCueTiming(live.start, val);
+        live.start = s;
+        live.end = e;
+        sortCues(ensureCaptions(state.project).cues);
+        save();
+        renderAll();
+      }, () => {
+        const live = captionOf(selected.id);
+        if (!live) return;
+        const p = Math.max(live.start + 1, Math.round(state.playhead));
+        checkpoint();
+        live.end = p;
+        sortCues(ensureCaptions(state.project).cues);
+        save();
+        renderAll();
+      }),
+    );
+    ed.append(timing);
+
+    const cueBtns = document.createElement("div");
+    cueBtns.className = "cap-actions";
+    const jumpBtn = document.createElement("button");
+    jumpBtn.type = "button";
+    jumpBtn.className = "quiet small";
+    jumpBtn.textContent = "Jump to cue";
+    jumpBtn.addEventListener("click", () => { setSource(null); seek(selected.start); });
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "quiet small danger";
+    delBtn.textContent = "Delete cue";
+    delBtn.addEventListener("click", () => removeCaption(selected.id));
+    cueBtns.append(jumpBtn, delBtn);
+    ed.append(cueBtns);
+
+    edSec.append(ed);
+    frag.append(edSec);
+  }
+
+  // Cue list
+  const listSec = document.createElement("div");
+  listSec.className = "section";
+  const listHead = document.createElement("div");
+  listHead.className = "cap-actions";
+  const listTitle = document.createElement("h3");
+  listTitle.textContent = `Cues (${cues.length})`;
+  listTitle.style.margin = "0 auto 0 0";
+  listHead.append(listTitle);
+  if (cues.length) {
+    const clearBtn = document.createElement("button");
+    clearBtn.type = "button";
+    clearBtn.className = "quiet small danger";
+    clearBtn.textContent = "Clear all";
+    clearBtn.addEventListener("click", () => {
+      checkpoint();
+      ensureCaptions(state.project).cues = [];
+      state.caption = null;
+      save();
+      renderAll();
+    });
+    listHead.append(clearBtn);
+  }
+  listSec.append(listHead);
+
+  if (!cues.length) {
+    const empty = document.createElement("p");
+    empty.className = "hint";
+    empty.textContent = "No captions yet. Add a cue at the playhead, import an .srt file, or generate from cut audio with local Whisper.";
+    listSec.append(empty);
+  } else {
+    const list = document.createElement("div");
+    list.className = "cap-list";
+    for (const cue of cues) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "cap-row" + (cue.id === state.caption ? " on" : "");
+      const tc = document.createElement("span");
+      tc.className = "cap-row-time";
+      tc.textContent = `${timecode(cue.start)}–${timecode(cue.end)}`;
+      const tx = document.createElement("span");
+      tx.className = "cap-row-text";
+      tx.textContent = cue.text.replace(/\s+/g, " ").trim();
+      btn.append(tc, tx);
+      btn.addEventListener("click", () => selectCaption(cue.id, { jump: true }));
+      list.append(btn);
+    }
+    listSec.append(list);
+  }
+  frag.append(listSec);
+  panel.replaceChildren(frag);
 }
 
 // How far a VFX render has got, wherever it shows: on the clip, on the Render button and in the page's title, so it
@@ -11061,65 +12227,816 @@ function motionRangeBounds(clip, take, item) {
   return { a: raw.a, b, total: take.frames, clamped };
 }
 
-function openPromptEdit(clip, item) {
-  const take = activeTake(clip);
-  if (!take || jobFor(clip.id)) return;
-  const range = promptEditRange(clip, take, item);
-  if (!range || range.b - range.a < 2 * FPS || range.b - range.a > 15 * FPS) {
-    toast("Mark 2 to 15 seconds within this clip with In and Out, or trim it to that length.", true);
+let editMaskSession = null;
+
+function promptEditSourcePlacement(clip, preferredItem = null) {
+  if (!clip) return null;
+  if (viewing()?.id === clip.id) return null;
+  if (preferredItem && preferredItem.clip === clip.id) return preferredItem;
+  const placements = sorted().filter(item => item.clip === clip.id);
+  const at = leading(state.playhead);
+  if (at && at.clip === clip.id) return at;
+  return placements.find(item => item.id === state.item) || placements[0] || null;
+}
+
+function editMaskDisplayGeometry(session = editMaskSession) {
+  if (!session) return null;
+  const video = front;
+  const screen = $("screen");
+  if (!video || !screen || !video.classList.contains("show")) return null;
+  const isSource = viewing()?.id === session.clip;
+  const clip = clipOf(session.clip);
+  const take = clip?.takes?.find(t => t.id === session.take) || activeTake(clip);
+  const sourceSize = (take && takeShape(take)) || session.sourceSize;
+  let displayRect;
+  let visibleBox;
+  if (isSource) {
+    const box = video.getBoundingClientRect();
+    const sw = video.videoWidth || sourceSize[0] || 1;
+    const sh = video.videoHeight || sourceSize[1] || 1;
+    if (!box.width || !box.height) return null;
+    const scale = Math.min(box.width / sw, box.height / sh);
+    const width = sw * scale, height = sh * scale;
+    displayRect = { left: box.left + (box.width - width) / 2, top: box.top + (box.height - height) / 2, width, height };
+    visibleBox = { x: 0, y: 0, w: 1, h: 1 };
+  } else {
+    const plane = video.parentElement?.getBoundingClientRect();
+    if (!plane || !plane.width || !plane.height) return null;
+    const at = leading(state.playhead);
+    const placement = (at && at.clip === session.clip) ? at : promptEditSourcePlacement(clip, session.item);
+    displayRect = { left: plane.left, top: plane.top, width: plane.width, height: plane.height };
+    visibleBox = visibleSourceBox(sourceSize, cutShape(), placement?.crop || null, false);
+  }
+  return { screenRect: screen.getBoundingClientRect(), displayRect, visibleBox, sourceSize };
+}
+
+function paintEditMaskOverlay() {
+  const layer = $("editMaskLayer"), box = $("editMaskBox"), bar = $("editMaskBar"), readout = $("editMaskReadout");
+  if (!layer || !box || !bar) return;
+  if (!editMaskSession) {
+    layer.hidden = true;
+    bar.hidden = true;
     return;
   }
-  promptEditTarget = { folder: state.folder, clip: clip.id, take: take.id, in: range.a, out: range.b };
+  if (editMaskSession.folder !== state.folder) {
+    closeEditMaskInViewer(false);
+    return;
+  }
+  const geom = editMaskDisplayGeometry(editMaskSession);
+  if (!geom) {
+    layer.hidden = true;
+    bar.hidden = false;
+    if (readout) readout.textContent = "Move playhead onto the take to draw a mask.";
+    return;
+  }
+  const { screenRect, displayRect, visibleBox, sourceSize } = geom;
+  editMaskSession.sourceSize = sourceSize;
+  layer.hidden = false;
+  bar.hidden = false;
+  Object.assign(layer.style, {
+    left: (displayRect.left - screenRect.left) + "px",
+    top: (displayRect.top - screenRect.top) + "px",
+    width: displayRect.width + "px",
+    height: displayRect.height + "px",
+  });
+  const mapped = sourceRegionToViewer(editMaskSession.region, displayRect, visibleBox);
+  if (mapped) {
+    Object.assign(box.style, {
+      left: mapped.left + "px",
+      top: mapped.top + "px",
+      width: Math.max(8, mapped.width) + "px",
+      height: Math.max(8, mapped.height) + "px",
+    });
+  }
+  const px = regionToPixels(editMaskSession.region, sourceSize);
+  const label = `Mask ${px.w} × ${px.h} px at (${px.x}, ${px.y}) of ${sourceSize[0]} × ${sourceSize[1]}`
+    + (mapped?.clipped ? " · extends outside crop" : "");
+  if (readout) readout.textContent = label;
+  box.setAttribute("aria-label", label + ". Arrow keys move, Alt+arrow keys resize, Enter uses mask, Escape cancels.");
+}
+
+function closeEditMaskInViewer(reopenDialog = false) {
+  const session = editMaskSession;
+  editMaskSession = null;
+  if ($("editMaskLayer")) $("editMaskLayer").hidden = true;
+  if ($("editMaskBar")) $("editMaskBar").hidden = true;
+  if (reopenDialog && session && promptEditTarget && promptEditTarget.folder === state.folder) {
+    promptEditTarget.region = clampRegion(session.region);
+    promptEditTarget.scope = "region";
+    $("promptEditScope").value = "region";
+    syncPromptEditRegionInputs();
+    syncPromptEditUI();
+    $("promptEdit").showModal();
+    $("promptEditText").focus();
+  }
+}
+
+function startEditMaskInViewer(reopenDialog = true) {
+  if (!promptEditTarget) return;
+  const clip = clipOf(promptEditTarget.clip);
+  const take = clip?.takes?.find(t => t.id === promptEditTarget.take);
+  if (!clip || !take) {
+    toast("The source take is no longer available.", true);
+    return;
+  }
+  if (state.comparison) closeComparison();
+  if (noting.active) closeNote();
+  if (state.playing) setPlaying(false);
+  if ($("promptEdit").open) $("promptEdit").close();
+
+  const sourceSize = takeShape(take);
+  const placement = promptEditSourcePlacement(clip, promptEditTarget.item);
+  const onTimelineHere = !viewing() && placement && leading(state.playhead)?.id === placement.id;
+  if (!onTimelineHere && viewing()?.id !== clip.id) {
+    if (placement) {
+      const targetFrame = Math.max(placement.in, Math.min(placement.out - 1, promptEditTarget.in));
+      const timelineAt = Math.round(placement.start + (targetFrame - placement.in) / speedOf(placement));
+      seek(timelineAt);
+    } else {
+      setSource(clip.id);
+      seek(Math.max(0, Math.min(take.frames - 1, promptEditTarget.in)));
+    }
+  }
+  showWorkspacePanel("viewer");
+  const isSource = viewing()?.id === clip.id;
+  const activePlacement = isSource ? null : promptEditSourcePlacement(clip, promptEditTarget.item);
+  const vis = visibleSourceBox(sourceSize, cutShape(), activePlacement?.crop || null, isSource);
+  const initialRegion = promptEditTarget.region ? clampRegion(promptEditTarget.region) : defaultRegionInView(vis);
+  editMaskSession = {
+    folder: state.folder,
+    clip: clip.id,
+    take: take.id,
+    item: activePlacement,
+    sourceSize,
+    region: initialRegion,
+    reopenDialog,
+    drag: null,
+  };
+  paintEditMaskOverlay();
+  requestAnimationFrame(() => {
+    paintEditMaskOverlay();
+    $("editMaskBox")?.focus({ preventScroll: true });
+  });
+}
+
+function syncPromptEditRegionInputs() {
+  if (!promptEditTarget) return;
+  const [sw, sh] = promptEditTarget.sourceSize;
+  const reg = clampRegion(promptEditTarget.region);
+  promptEditTarget.region = reg;
+  const px = regionToPixels(reg, [sw, sh]);
+  const setVal = (id, val, max) => {
+    const el = $(id);
+    if (!el) return;
+    el.max = String(max);
+    el.value = String(val);
+  };
+  setVal("promptEditRegionX", px.x, Math.max(0, sw - 1));
+  setVal("promptEditRegionY", px.y, Math.max(0, sh - 1));
+  setVal("promptEditRegionW", px.w, sw);
+  setVal("promptEditRegionH", px.h, sh);
+  if ($("promptEditRegionSummary")) {
+    $("promptEditRegionSummary").textContent = `${px.w} × ${px.h} px at (${px.x}, ${px.y}) of ${sw} × ${sh}`;
+  }
+}
+
+function readPromptEditOutpaint() {
+  const pct = (id) => Math.max(0, Number($(id)?.value || 0)) / 100;
+  return {
+    left: pct("promptEditOutLeft"),
+    right: pct("promptEditOutRight"),
+    top: pct("promptEditOutTop"),
+    bottom: pct("promptEditOutBottom"),
+    feather: Number($("promptEditOutFeather")?.value ?? DEFAULT_FEATHER_PX),
+  };
+}
+
+function writePromptEditOutpaint(op) {
+  const setPct = (id, frac) => {
+    const el = $(id);
+    if (el) el.value = String(Math.round((Number(frac) || 0) * 100));
+  };
+  setPct("promptEditOutLeft", op.left);
+  setPct("promptEditOutRight", op.right);
+  setPct("promptEditOutTop", op.top);
+  setPct("promptEditOutBottom", op.bottom);
+}
+
+function syncPromptEditUI() {
+  if (!promptEditTarget) return;
+  const target = promptEditTarget;
+  const scope = $("promptEditScope")?.value || "whole";
+  target.scope = scope;
+  const isRegion = scope === "region";
+  const isOutpaint = scope === "outpaint";
+  const cropRepaint = Boolean($("promptEditCropRepaint")?.checked);
+
+  if ($("promptEditRegionPanel")) $("promptEditRegionPanel").hidden = !isRegion;
+  if ($("promptEditOutpaintPanel")) $("promptEditOutpaintPanel").hidden = !isOutpaint;
+
+  const firstField = $("promptEditFirstField");
+  const hideFirst = isOutpaint || (isRegion && cropRepaint);
+  if (firstField) firstField.hidden = hideFirst;
+  if (hideFirst && $("promptEditFirst")) $("promptEditFirst").value = "";
+
+  const inVal = Math.round(Number($("promptEditIn")?.value ?? target.in));
+  const outVal = Math.round(Number($("promptEditOut")?.value ?? target.out));
+  target.in = inVal;
+  target.out = outVal;
+  const range = validateEditRange(inVal, outVal, target.totalFrames, FPS);
+  const [sw, sh] = target.sourceSize;
+  const spanText = Number.isInteger(inVal) && Number.isInteger(outVal) && outVal > inVal
+    ? `${timecode(Math.max(0, inVal))} – ${timecode(Math.max(0, outVal - 1))} · ${((outVal - inVal) / FPS).toFixed(2)} s`
+    : `${inVal} – ${outVal}`;
+  $("promptEditRange").textContent = `${target.clipName} · ${spanText} · ${sw}×${sh}`;
+
+  const text = $("promptEditText");
+  if (isOutpaint) {
+    text.placeholder = "Extend the sunlit stone courtyard and distant hills seamlessly into the new borders.";
+    const op = readPromptEditOutpaint();
+    const checked = validateOutpaint(op);
+    const layout = outpaintLayout(op, [sw, sh]);
+    if ($("promptEditOutpaintSummary")) {
+      $("promptEditOutpaintSummary").textContent = checked.ok
+        ? `${sw}×${sh} → ${layout.outWidth}×${layout.outHeight} px`
+        : checked.error;
+    }
+  } else if (isRegion) {
+    text.placeholder = cropRepaint
+      ? "Sharpen the face with warm natural lighting and a gentle smile."
+      : "Replace the coffee cup on the table with a small brass lantern.";
+    syncPromptEditRegionInputs();
+  } else {
+    text.placeholder = "Turn the scene into black and white. Keep the same framing and movement.";
+  }
+
+  const status = $("promptEditStatus"), go = $("promptEditRender");
+  let error = range.ok ? "" : range.error;
+  if (!error && isOutpaint) {
+    const checked = validateOutpaint(readPromptEditOutpaint());
+    if (!checked.ok) error = checked.error;
+  }
+  if (error) {
+    status.textContent = error;
+    status.classList.add("bad");
+    go.disabled = true;
+  } else {
+    status.classList.remove("bad");
+    status.textContent = isRegion
+      ? "Repaints only the masked region over this time range; pixels outside, other frames, and audio stay untouched."
+      : isOutpaint
+        ? "Expands the canvas around the original take; interior pixels, other frames, and audio stay untouched."
+        : "The edit appears in Takes and keeps the source audio.";
+    go.disabled = false;
+  }
+}
+
+function openPromptEdit(clip, item, opts = {}) {
+  const take = activeTake(clip);
+  if (!take || jobFor(clip.id)) return;
+  if (take.frames < 2 * FPS) {
+    toast("This take is shorter than 2 seconds. Prompt edits need 2 to 15 seconds.", true);
+    return;
+  }
+  const placement = promptEditSourcePlacement(clip, item);
+  const raw = promptEditRange(clip, take, placement);
+  const initial = initialEditRange(raw, take.frames, FPS);
+  const sourceSize = takeShape(take);
+  const isSource = viewing()?.id === clip.id;
+  const vis = visibleSourceBox(sourceSize, cutShape(), placement?.crop || null, isSource);
+  const scope = opts.scope || "whole";
+
+  promptEditTarget = {
+    folder: state.folder,
+    clip: clip.id,
+    clipName: clip.name,
+    take: take.id,
+    item: placement,
+    totalFrames: take.frames,
+    sourceSize,
+    in: initial.a,
+    out: initial.b,
+    markedRange: raw ? { a: raw.a, b: raw.b } : null,
+    scope,
+    region: clampRegion(opts.region || defaultRegionInView(vis)),
+  };
+
   $("promptEditForm").reset();
   $("promptEditTitle").textContent = "Edit with prompt";
   $("promptEditTextLabel").textContent = "What should change?";
   $("promptEditText").required = true;
-  $("promptEditText").placeholder = "Turn the scene into black and white. Keep the same framing and movement.";
   $("promptEditImageLabel").textContent = "Replacement first frame (optional)";
   $("promptEditFirst").required = false;
-  $("promptEditRange").textContent = clip.name + " · " + timecode(range.a) + " – " + timecode(range.b - 1)
-    + " · " + ((range.b - range.a) / FPS).toFixed(2) + " s";
-  $("promptEditStatus").textContent = "The edit appears in Takes and keeps the source audio.";
-  $("promptEditStatus").classList.remove("bad");
+  $("promptEditIn").min = "0";
+  $("promptEditIn").max = String(Math.max(0, take.frames - 1));
+  $("promptEditIn").value = String(initial.a);
+  $("promptEditOut").min = "1";
+  $("promptEditOut").max = String(take.frames);
+  $("promptEditOut").value = String(initial.b);
+  $("promptEditScope").value = scope;
+  $("promptEditRegionFeather").value = String(DEFAULT_FEATHER_PX);
+  $("promptEditOutFeather").value = String(DEFAULT_FEATHER_PX);
+  $("promptEditCropRepaint").checked = Boolean(opts.cropRepaint);
+  if ($("promptEditUseMarked")) {
+    const hasMarked = Boolean(raw && (raw.a !== 0 || raw.b !== take.frames));
+    $("promptEditUseMarked").hidden = !hasMarked;
+  }
+  syncPromptEditRegionInputs();
+  syncPromptEditUI();
+  if (initial.clamped && $("promptEditStatus") && !$("promptEditStatus").classList.contains("bad")) {
+    $("promptEditStatus").textContent = "Adjusted the initial range to fit the 2–15 second prompt edit window. Adjust In/Out if needed.";
+  }
+
+  if (opts.drawImmediately) {
+    startEditMaskInViewer(true);
+    return;
+  }
   $("promptEdit").showModal();
 }
 
 $("promptEditCancel").addEventListener("click", () => $("promptEdit").close());
 $("promptEdit").addEventListener("cancel", event => {
-  if ($("promptEditRender").disabled) event.preventDefault();
+  if ($("promptEditRender").disabled && $("promptEditCancel").disabled) event.preventDefault();
 });
+$("promptEditScope")?.addEventListener("change", syncPromptEditUI);
+$("promptEditCropRepaint")?.addEventListener("change", syncPromptEditUI);
+for (const id of ["promptEditIn", "promptEditOut", "promptEditRegionFeather", "promptEditOutFeather",
+  "promptEditOutLeft", "promptEditOutRight", "promptEditOutTop", "promptEditOutBottom"]) {
+  $(id)?.addEventListener("input", syncPromptEditUI);
+}
+for (const id of ["promptEditRegionX", "promptEditRegionY", "promptEditRegionW", "promptEditRegionH"]) {
+  $(id)?.addEventListener("change", () => {
+    if (!promptEditTarget) return;
+    promptEditTarget.region = pixelsToRegion({
+      x: Number($("promptEditRegionX").value),
+      y: Number($("promptEditRegionY").value),
+      w: Number($("promptEditRegionW").value),
+      h: Number($("promptEditRegionH").value),
+    }, promptEditTarget.sourceSize);
+    syncPromptEditRegionInputs();
+    syncPromptEditUI();
+  });
+}
+$("promptEditDrawMask")?.addEventListener("click", () => startEditMaskInViewer(true));
+$("promptEditRegionReset")?.addEventListener("click", () => {
+  if (!promptEditTarget) return;
+  const clip = clipOf(promptEditTarget.clip);
+  const isSource = viewing()?.id === clip?.id;
+  const vis = visibleSourceBox(promptEditTarget.sourceSize, cutShape(), promptEditTarget.item?.crop || null, isSource);
+  promptEditTarget.region = defaultRegionInView(vis);
+  syncPromptEditRegionInputs();
+  syncPromptEditUI();
+});
+$("promptEditUseMarked")?.addEventListener("click", () => {
+  if (!promptEditTarget?.markedRange) return;
+  const clamped = initialEditRange(promptEditTarget.markedRange, promptEditTarget.totalFrames, FPS);
+  $("promptEditIn").value = String(clamped.a);
+  $("promptEditOut").value = String(clamped.b);
+  syncPromptEditUI();
+});
+$("promptEditUseFull")?.addEventListener("click", () => {
+  if (!promptEditTarget) return;
+  const clamped = initialEditRange({ a: 0, b: promptEditTarget.totalFrames }, promptEditTarget.totalFrames, FPS);
+  $("promptEditIn").value = String(clamped.a);
+  $("promptEditOut").value = String(clamped.b);
+  syncPromptEditUI();
+});
+$("promptEditOut169")?.addEventListener("click", () => {
+  if (!promptEditTarget) return;
+  const preset = outpaintPresetForRatio(promptEditTarget.sourceSize, 16 / 9);
+  if (preset) writePromptEditOutpaint(preset);
+  syncPromptEditUI();
+});
+$("promptEditOut916")?.addEventListener("click", () => {
+  if (!promptEditTarget) return;
+  const preset = outpaintPresetForRatio(promptEditTarget.sourceSize, 9 / 16);
+  if (preset) writePromptEditOutpaint(preset);
+  syncPromptEditUI();
+});
+$("promptEditOut11")?.addEventListener("click", () => {
+  if (!promptEditTarget) return;
+  const preset = outpaintPresetForRatio(promptEditTarget.sourceSize, 1);
+  if (preset) writePromptEditOutpaint(preset);
+  syncPromptEditUI();
+});
+$("promptEditOutAll")?.addEventListener("click", () => {
+  writePromptEditOutpaint({ left: 0.2, right: 0.2, top: 0.2, bottom: 0.2 });
+  syncPromptEditUI();
+});
+$("promptEditOutReset")?.addEventListener("click", () => {
+  writePromptEditOutpaint({ left: 0, right: 0, top: 0, bottom: 0 });
+  syncPromptEditUI();
+});
+
+// Interactive Video Viewer Mask Overlay bindings (pointer draw/move/resize + keyboard navigation).
+(() => {
+  const layer = $("editMaskLayer"), box = $("editMaskBox");
+  if (!layer || !box) return;
+  layer.addEventListener("pointerdown", (event) => {
+    if (!editMaskSession || event.button !== 0) return;
+    const geom = editMaskDisplayGeometry(editMaskSession);
+    if (!geom) return;
+    const handle = event.target?.dataset?.handle || null;
+    const onBox = event.target === box || Boolean(handle);
+    const pt = viewerPointToSource(event.clientX, event.clientY, geom.displayRect, geom.visibleBox);
+    if (!pt) return;
+    event.preventDefault();
+    event.stopPropagation();
+    layer.setPointerCapture(event.pointerId);
+    editMaskSession.drag = {
+      id: event.pointerId,
+      kind: handle ? "resize" : onBox ? "move" : "draw",
+      handle,
+      startPt: pt,
+      startRegion: { ...editMaskSession.region },
+      geom,
+    };
+  });
+  layer.addEventListener("pointermove", (event) => {
+    const drag = editMaskSession?.drag;
+    if (!drag || event.pointerId !== drag.id) return;
+    const pt = viewerPointToSource(event.clientX, event.clientY, drag.geom.displayRect, drag.geom.visibleBox);
+    if (!pt) return;
+    const s = drag.startRegion;
+    const dx = pt.x - drag.startPt.x, dy = pt.y - drag.startPt.y;
+    if (drag.kind === "draw") {
+      const x = Math.min(drag.startPt.x, pt.x), y = Math.min(drag.startPt.y, pt.y);
+      const w = Math.abs(pt.x - drag.startPt.x), h = Math.abs(pt.y - drag.startPt.y);
+      if (w >= 0.01 && h >= 0.01) editMaskSession.region = clampRegion({ x, y, w, h });
+    } else if (drag.kind === "move") {
+      editMaskSession.region = clampRegion({ x: s.x + dx, y: s.y + dy, w: s.w, h: s.h });
+    } else if (drag.kind === "resize") {
+      let x0 = s.x, y0 = s.y, x1 = s.x + s.w, y1 = s.y + s.h;
+      if (drag.handle.includes("w")) x0 = Math.min(x1 - 0.01, Math.max(0, pt.x));
+      if (drag.handle.includes("e")) x1 = Math.max(x0 + 0.01, Math.min(1, pt.x));
+      if (drag.handle.includes("n")) y0 = Math.min(y1 - 0.01, Math.max(0, pt.y));
+      if (drag.handle.includes("s")) y1 = Math.max(y0 + 0.01, Math.min(1, pt.y));
+      editMaskSession.region = clampRegion({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+    }
+    paintEditMaskOverlay();
+  });
+  const endDrag = (event) => {
+    if (editMaskSession?.drag?.id === event.pointerId) {
+      editMaskSession.drag = null;
+      box.focus({ preventScroll: true });
+    }
+  };
+  layer.addEventListener("pointerup", endDrag);
+  layer.addEventListener("pointercancel", endDrag);
+  layer.addEventListener("lostpointercapture", () => { if (editMaskSession) editMaskSession.drag = null; });
+  box.addEventListener("keydown", (event) => {
+    if (!editMaskSession) return;
+    if (event.key === "Enter") {
+      event.preventDefault();
+      closeEditMaskInViewer(true);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeEditMaskInViewer(editMaskSession.reopenDialog);
+      return;
+    }
+    const delta = { ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1] }[event.key];
+    if (!delta) return;
+    event.preventDefault();
+    const step = event.shiftKey ? 10 : 1;
+    const dx = event.altKey ? 0 : delta[0] * step;
+    const dy = event.altKey ? 0 : delta[1] * step;
+    const dw = event.altKey ? delta[0] * step : 0;
+    const dh = event.altKey ? delta[1] * step : 0;
+    editMaskSession.region = nudgeRegion(editMaskSession.region, dx, dy, dw, dh, editMaskSession.sourceSize);
+    paintEditMaskOverlay();
+  });
+  $("editMaskReset")?.addEventListener("click", () => {
+    if (!editMaskSession) return;
+    const geom = editMaskDisplayGeometry(editMaskSession);
+    editMaskSession.region = defaultRegionInView(geom?.visibleBox || { x: 0, y: 0, w: 1, h: 1 });
+    paintEditMaskOverlay();
+    box.focus({ preventScroll: true });
+  });
+  $("editMaskCancel")?.addEventListener("click", () => closeEditMaskInViewer(Boolean(editMaskSession?.reopenDialog)));
+  $("editMaskDone")?.addEventListener("click", () => closeEditMaskInViewer(true));
+})();
+
 $("promptEditForm").addEventListener("submit", async event => {
   event.preventDefault();
   const target = promptEditTarget;
   const status = $("promptEditStatus"), go = $("promptEditRender"), cancel = $("promptEditCancel");
-  const prompt = $("promptEditText").value.trim();
-  if (!prompt) {
+  const clip = clipOf(target.clip);
+  const scope = $("promptEditScope")?.value || "whole";
+  const inFrame = Math.round(Number($("promptEditIn")?.value ?? target.in));
+  const outFrame = Math.round(Number($("promptEditOut")?.value ?? target.out));
+  const feather = Number(scope === "outpaint" ? $("promptEditOutFeather")?.value : $("promptEditRegionFeather")?.value);
+  const cropRepaint = Boolean($("promptEditCropRepaint")?.checked);
+  const file = $("promptEditFirst").files[0];
+
+  const precheck = buildPromptEditPayload({
+    take: target.take,
+    inFrame,
+    outFrame,
+    totalFrames: target.totalFrames,
+    prompt: $("promptEditText").value,
+    scope,
+    region: target.region,
+    feather,
+    cropRepaint,
+    outpaint: scope === "outpaint" ? readPromptEditOutpaint() : null,
+    first: file ? { file: file.name } : null,
+    fps: FPS,
+  });
+  if (!precheck.ok) {
     status.classList.add("bad");
-    status.textContent = "Describe what should change.";
-    $("promptEditText").focus();
+    status.textContent = precheck.error;
+    if (!$("promptEditText").value.trim()) $("promptEditText").focus();
     return;
   }
-  const clip = clipOf(target.clip);
+
   go.disabled = cancel.disabled = true;
   status.classList.remove("bad");
   status.textContent = "Queueing prompt edit…";
   try {
     if (target.folder !== state.folder || !clip?.takes.some(take => take.id === target.take))
       throw new Error("The source take is unavailable. Reopen the render dialog.");
-    const edit = { take: target.take, in: target.in, out: target.out, prompt };
-    const file = $("promptEditFirst").files[0];
-    if (file) edit.first = await uploadPicture(file);
+    const firstAsset = file ? await uploadPicture(file) : null;
+    const built = buildPromptEditPayload({
+      take: target.take,
+      inFrame,
+      outFrame,
+      totalFrames: target.totalFrames,
+      prompt: $("promptEditText").value,
+      scope,
+      region: target.region,
+      feather,
+      cropRepaint,
+      outpaint: scope === "outpaint" ? readPromptEditOutpaint() : null,
+      first: firstAsset,
+      fps: FPS,
+    });
+    if (!built.ok) throw new Error(built.error);
     if (target.folder !== state.folder) throw new Error("The project changed. Reopen the render dialog.");
-    if (!await renderClip(clip, $("promptEditQuality").value, undefined, undefined, edit))
+    if (!await renderClip(clip, $("promptEditQuality").value, undefined, undefined, built.edit))
       throw new Error("The edit was not queued. Check whether the clip is already rendering.");
     $("promptEdit").close();
     if (clip.id === state.clip) showTab("takes");
-    toast("Prompt edit queued. The new take will appear in Takes.");
+    toast(scope === "region" ? "Region edit queued. The new take will appear in Takes."
+      : scope === "outpaint" ? "Canvas outpaint queued. The new take will appear in Takes."
+      : "Prompt edit queued. The new take will appear in Takes.");
   } catch (error) {
     status.textContent = error.message;
     status.classList.add("bad");
   } finally {
     go.disabled = cancel.disabled = false;
+  }
+});
+
+let audioEditTarget = null;
+let audioEditSession = 0;
+
+function audioEditRanges(clip, take, selected) {
+  if (!clip || !take || !take.frames) return null;
+  const full = { a: 0, b: take.frames };
+  const inSourceView = viewing()?.id === clip.id;
+  if (inSourceView) {
+    if (!state.sourceRange) return { full, marked: null, markedOutside: false, unplaced: false, defaultScope: "full" };
+    const marked = promptEditRange(clip, take, selected);
+    return { full, marked, markedOutside: !marked, unplaced: false, defaultScope: marked ? "marked" : "full" };
+  }
+  if (!state.range) return { full, marked: null, markedOutside: false, unplaced: false, defaultScope: "full" };
+  const placements = sorted().filter(item => item.clip === clip.id);
+  const item = selected || placements.find(entry => entry.id === state.item) || placements[0];
+  if (!item) return { full, marked: null, markedOutside: false, unplaced: true, defaultScope: "full" };
+  const marked = promptEditRange(clip, take, item);
+  if (!marked) return { full, marked: null, markedOutside: true, unplaced: false, defaultScope: "full" };
+  return { full, marked, markedOutside: false, unplaced: false, defaultScope: "marked" };
+}
+
+function audioEditRangeText(range, totalFrames) {
+  const count = Math.max(0, range.b - range.a);
+  const partial = range.a > 0 || range.b < totalFrames;
+  return timecode(range.a) + " – " + timecode(Math.max(range.a, range.b - 1))
+    + " · " + count + (count === 1 ? " frame" : " frames") + " (" + (count / FPS).toFixed(2) + " s)"
+    + (partial ? " · audio outside range kept" : " · entire take");
+}
+
+function verifyAudioEditSource(target) {
+  if (!target || target.folder !== state.folder) {
+    throw new Error("The project changed. Reopen Edit audio.");
+  }
+  const clip = clipOf(target.clip);
+  const source = clip?.takes?.find(take => take.id === target.take);
+  if (!source) {
+    throw new Error("The source take is unavailable. Reopen Edit audio.");
+  }
+  if (source.file !== target.takeFile || (source.subfolder || "") !== target.takeSubfolder || source.frames !== target.takeFrames) {
+    throw new Error("The source take changed. Reopen Edit audio.");
+  }
+  return { clip, source };
+}
+
+function audioRegenRangeError(range) {
+  if (!range || range.b <= range.a) return "Select a valid 2 to 15 second range to regenerate audio.";
+  const count = range.b - range.a;
+  if (count < 2 * FPS || count > 15 * FPS) {
+    return "Redo sound requires a 2 to 15 second range (selected: " + (count / FPS).toFixed(2)
+      + " s). Mark 2–15 s with In and Out or choose Replace/Mute.";
+  }
+  return "";
+}
+
+async function submitAudioEdit(target, { scope, mode, file, prompt = "", session = audioEditSession, onStatus = () => {} } = {}) {
+  const range = scope === "marked" ? target?.marked : target?.full;
+  if (!range || range.b <= range.a) throw new Error("Select a valid audio edit range.");
+  if (mode !== "replace" && mode !== "mute" && mode !== "regenerate") {
+    throw new Error("Choose Replace audio, Mute range, or Redo sound.");
+  }
+  const cleanPrompt = String(prompt || "").trim();
+  if (mode === "replace") {
+    if (!file) throw new Error("Choose an audio file to upload.");
+    if (!AUDIO_EXT.test(file.name || "")) throw new Error("Choose a WAV, MP3, FLAC, M4A, OGG, OPUS or AAC audio file.");
+  } else if (mode === "regenerate") {
+    const rangeErr = audioRegenRangeError(range);
+    if (rangeErr) throw new Error(rangeErr);
+    if (!cleanPrompt || cleanPrompt.length > 12000) throw new Error("Describe the sound or dialogue to generate (up to 12,000 characters).");
+    if (typeof jobFor === "function" && jobFor(target.clip)) throw new Error("This clip is already rendering.");
+  }
+  await flush();
+  if (session !== audioEditSession) return null;
+  verifyAudioEditSource(target);
+  const payload = {
+    clip: target.clip,
+    take: target.take,
+    in: range.a,
+    out: range.b,
+    mode,
+    client: clientId,
+  };
+  if (mode === "replace") {
+    onStatus("Uploading replacement audio…");
+    const asset = await uploadAudio(file, target.folder);
+    if (session !== audioEditSession) return null;
+    verifyAudioEditSource(target);
+    payload.audio = { file: asset.file, subfolder: asset.subfolder || "" };
+    if (file.name) payload.name = file.name;
+  } else if (mode === "regenerate") {
+    payload.prompt = cleanPrompt;
+  }
+  onStatus(mode === "mute" ? "Muting audio range…" : mode === "regenerate" ? "Queueing redo sound render…" : "Applying audio edit…");
+  const reply = await postJson("/project/" + target.folder + "/audio-edit", payload);
+  if (target.folder !== state.folder || session !== audioEditSession) return null;
+  if (reply?.project) {
+    if (!unsaved()) adopt(reply.project);
+    else {
+      await flush();
+      if (target.folder === state.folder) await refreshProject(false);
+    }
+  }
+  return reply;
+}
+
+function updateAudioEditUi() {
+  const target = audioEditTarget;
+  if (!target) return;
+  const scope = $("audioEditScopeMarked").checked && target.marked ? "marked" : "full";
+  const mode = $("audioEditModeMute").checked ? "mute" : $("audioEditModeRegenerate").checked ? "regenerate" : "replace";
+  const range = scope === "marked" ? target.marked : target.full;
+  const isReplace = mode === "replace";
+  const isRegen = mode === "regenerate";
+  $("audioEditFileWrap").hidden = !isReplace;
+  $("audioEditFile").required = isReplace;
+  $("audioEditPromptWrap").hidden = !isRegen;
+  $("audioEditPrompt").required = isRegen;
+  $("audioEditApply").textContent = isRegen ? "Queue redo sound" : isReplace ? "Create audio take" : "Create muted take";
+  const status = $("audioEditStatus");
+  if (isRegen) {
+    const rangeErr = audioRegenRangeError(range);
+    if (rangeErr) {
+      status.classList.add("bad");
+      status.textContent = rangeErr;
+      $("audioEditApply").disabled = true;
+      return;
+    }
+    $("audioEditApply").disabled = Boolean(jobFor(target.clip));
+    status.classList.remove("bad");
+    status.textContent = "Redo sound on " + audioEditRangeText(range, target.takeFrames)
+      + ". Queues an H3 render using only generated audio in this range; picture frames and the current cut stay unchanged.";
+    return;
+  }
+  $("audioEditApply").disabled = false;
+  status.classList.remove("bad");
+  const actionText = isReplace ? "Replace audio" : "Mute audio";
+  status.textContent = actionText + " on " + audioEditRangeText(range, target.takeFrames)
+    + ". Picture frames stay intact and the current cut selection is unchanged.";
+}
+
+function openAudioEdit(clip, item) {
+  const take = activeTake(clip);
+  if (!take || !take.frames) return;
+  const ranges = audioEditRanges(clip, take, item);
+  if (!ranges) return;
+  const takeIndex = Math.max(0, clip.takes.indexOf(take));
+  audioEditSession += 1;
+  audioEditTarget = {
+    folder: state.folder,
+    clip: clip.id,
+    take: take.id,
+    takeIndex,
+    takeFile: take.file,
+    takeSubfolder: take.subfolder || "",
+    takeFrames: take.frames,
+    full: ranges.full,
+    marked: ranges.marked,
+    markedOutside: ranges.markedOutside,
+  };
+  $("audioEditForm").reset();
+  $("audioEditSummary").textContent = clip.name + " · Take " + (takeIndex + 1)
+    + " · " + take.frames + " frames (" + (take.frames / FPS).toFixed(2) + " s)";
+  const markedInput = $("audioEditScopeMarked");
+  const fullInput = $("audioEditScopeFull");
+  markedInput.disabled = !ranges.marked;
+  $("audioEditScopeMarkedRow").setAttribute("aria-disabled", String(!ranges.marked));
+  $("audioEditMarkedDesc").textContent = ranges.marked
+    ? audioEditRangeText(ranges.marked, take.frames)
+    : ranges.markedOutside
+      ? "Marked In/Out does not overlap this clip."
+      : ranges.unplaced
+        ? "Place this clip or open it in the source viewer to use In/Out."
+        : "No In/Out range marked (use I and O to mark a range).";
+  $("audioEditFullDesc").textContent = audioEditRangeText(ranges.full, take.frames);
+  markedInput.checked = ranges.defaultScope === "marked";
+  fullInput.checked = ranges.defaultScope !== "marked";
+  const busy = Boolean(jobFor(clip.id));
+  $("audioEditModeRegenerate").disabled = busy;
+  $("audioEditModeRegenerateRow").setAttribute("aria-disabled", String(busy));
+  $("audioEditRegenerateDesc").textContent = busy
+    ? "Wait for the active render on this clip to finish."
+    : "Regenerate 2–15 s of sound or dialogue with H3 while keeping all picture frames";
+  $("audioEditModeReplace").checked = true;
+  $("audioEditModeMute").checked = false;
+  $("audioEditModeRegenerate").checked = false;
+  updateAudioEditUi();
+  $("audioEdit").showModal();
+}
+
+$("audioEditCancel").addEventListener("click", () => $("audioEdit").close());
+$("audioEdit").addEventListener("cancel", event => {
+  if ($("audioEditApply").disabled && $("audioEditCancel").disabled) event.preventDefault();
+});
+$("audioEdit").addEventListener("close", () => {
+  if (!$("audioEditCancel").disabled) audioEditSession += 1;
+});
+for (const id of ["audioEditScopeMarked", "audioEditScopeFull", "audioEditModeReplace", "audioEditModeMute", "audioEditModeRegenerate"]) {
+  $(id).addEventListener("change", updateAudioEditUi);
+}
+$("audioEditForm").addEventListener("submit", async event => {
+  event.preventDefault();
+  const target = audioEditTarget;
+  const session = audioEditSession;
+  if (!target) return;
+  const status = $("audioEditStatus"), go = $("audioEditApply"), cancel = $("audioEditCancel");
+  const scope = $("audioEditScopeMarked").checked && target.marked ? "marked" : "full";
+  const mode = $("audioEditModeMute").checked ? "mute" : $("audioEditModeRegenerate").checked ? "regenerate" : "replace";
+  const file = $("audioEditFile").files[0] || null;
+  const prompt = $("audioEditPrompt").value;
+  const controls = [go, cancel, $("audioEditScopeMarked"), $("audioEditScopeFull"),
+    $("audioEditModeReplace"), $("audioEditModeMute"), $("audioEditModeRegenerate"),
+    $("audioEditFile"), $("audioEditPrompt")];
+  const wasMarkedDisabled = $("audioEditScopeMarked").disabled;
+  const wasRegenDisabled = $("audioEditModeRegenerate").disabled;
+  controls.forEach(el => { el.disabled = true; });
+  status.classList.remove("bad");
+  try {
+    const reply = await submitAudioEdit(target, {
+      scope,
+      mode,
+      file,
+      prompt,
+      session,
+      onStatus: text => {
+        if (session === audioEditSession) {
+          status.classList.remove("bad");
+          status.textContent = text;
+        }
+      },
+    });
+    if (!reply || session !== audioEditSession) return;
+    $("audioEdit").close();
+    if (target.clip === state.clip) showTab("takes");
+    toast(mode === "mute"
+      ? "Audio muted. Switch to the new take in Takes to use it."
+      : mode === "regenerate"
+        ? "Redo sound queued. The new take will appear in Takes when ready."
+        : "Audio edited. Switch to the new take in Takes to use it.");
+  } catch (error) {
+    if (session === audioEditSession) {
+      status.textContent = error.message;
+      status.classList.add("bad");
+      if (mode === "replace" && !file) $("audioEditFile").focus();
+      else if (mode === "regenerate" && !prompt.trim()) $("audioEditPrompt").focus();
+    }
+  } finally {
+    controls.forEach(el => { el.disabled = false; });
+    $("audioEditScopeMarked").disabled = wasMarkedDisabled;
+    $("audioEditModeRegenerate").disabled = wasRegenDisabled;
   }
 });
 
@@ -12434,10 +14351,13 @@ function openWriter(job) {
   $("writerTitle").textContent = job.title;
   // Which model writes, with a way to choose another without leaving for the Project tab.
   const given = writer.settings();
+  const preset = writer.activePreset();
   const using = document.createElement("div");
   using.className = "writer-using";
   const named = document.createElement("span");
-  named.textContent = "Uses " + given.model + (writer.provider(given.type).local ? ", run by this ComfyUI." : " on " + writer.provider(given.type).title + ".");
+  named.textContent = "Uses " + given.model
+    + (writer.provider(given.type).local ? ", run by this ComfyUI" : " on " + writer.provider(given.type).title)
+    + (preset && preset.id !== "default" ? " · Preset: " + preset.name : "") + ".";
   const change = document.createElement("button");
   change.className = "quiet small";
   change.textContent = "Change";
@@ -12450,6 +14370,9 @@ function openWriter(job) {
   using.append(named, change);
   for (const added of writing.added) URL.revokeObjectURL(added.thumb);
   writing.added = [];
+  for (const initial of (job.initialPictures || []).slice(0, WRITER_ADDED_MOST)) {
+    if (initial?.blob) writing.added.push({ blob: initial.blob, name: initial.name || "", thumb: URL.createObjectURL(initial.blob) });
+  }
   $("writerAsk").replaceChildren(...job.fields, picturesStrip(), using);
   for (const area of $("writerAsk").querySelectorAll("textarea")) area.dataset.castMention = "all";
   $("writerPreview").replaceChildren();
@@ -12493,6 +14416,7 @@ function openWriter(job) {
   };
   $("writer").showModal();
   $("writerAsk").querySelector("textarea")?.focus();
+  if (job.autoRun) $("writerGo").click();
 }
 
 // The clips on either side of this one in the cut, so the model keeps the shot in step with them.
@@ -12503,6 +14427,48 @@ function neighbours(clip) {
   return at < 0 ? { before: null, after: null } : { before: other(placed[at - 1]), after: other(placed[at + 1]) };
 }
 
+// Compact timeline shot summaries in cut order for continuity-aware shot planning.
+function timelineShotContext(project = state.project) {
+  if (!project) return [];
+  const byId = new Map((project.clips || []).map((c) => [c.id, c]));
+  return [...(project.timeline || [])]
+    .sort((a, b) => a.start - b.start)
+    .map((item) => byId.get(item.clip))
+    .filter(Boolean)
+    .map((clip) => ({
+      name: clip.name || "",
+      seconds: clip.seconds || 5,
+      camera: clip.camera || "",
+      action: clip.action || "",
+      dialogue: clip.dialogue || "",
+    }));
+}
+
+// Create new clips from planned shots and place them on the timeline (at the end or right after a chosen item).
+function applyPlannedShots(made, { placement = "end", afterItemId = null, binId = null } = {}) {
+  const anchor = placement === "after" && afterItemId
+    ? state.project.timeline.find((item) => item.id === afterItemId) || null
+    : null;
+  let cursor = anchor ? itemEnd(anchor) : sceneEnd();
+  let firstClip = null;
+  let firstItem = null;
+  for (const shot of made) {
+    const clip = {
+      id: uid("c"), name: shot.name, action: shot.action, camera: shot.camera, speaker: shot.speaker,
+      dialogue: shot.dialogue, sound: shot.sound, music: shot.music, seconds: shot.seconds, takes: [], active: null,
+    };
+    const cast = castIn(shot.action);
+    if (cast.length) clip.cast = cast;
+    if (binId) clip.bin = binId;
+    state.project.clips.push(clip);
+    const placed = placeOnTimeline(clip, cursor);
+    cursor = itemEnd(placed);
+    firstClip = firstClip || clip;
+    firstItem = firstItem || placed;
+  }
+  return { firstClip, firstItem, placedAfter: Boolean(anchor) };
+}
+
 // Cast members with a picture or a RefMod join a clip's cast when its text places them.
 function castIn(text) {
   return (state.project.cast || [])
@@ -12510,15 +14476,17 @@ function castIn(text) {
     .map((person) => person.id);
 }
 
-function openRewrite(clip) {
+function openRewrite(clip, options = {}) {
+  const opts = options && typeof options === "object" && !(options instanceof Event) ? options : {};
   const empty = !String(clip.action || "").trim();
-  const directions = plainField(empty ? "What is this shot" : "What should change", "", {
+  const directions = plainField(empty ? "What is this shot" : "What should change", opts.directions || "", {
     area: true,
     placeholder: empty ? "A keeper climbs the lighthouse stairs at dusk, out of breath." : "Leave empty to tighten it as it is. Or: make it night, slow the camera, add a line.",
   });
   openWriter({
     title: (empty ? "Write " : "Rewrite ") + clip.name,
     fields: [directions.wrap],
+    initialPictures: opts.pictures || [],
     go: empty ? "Write" : "Rewrite",
     use: () => "Use it",
     run: (pictures) => writer.rewrite({ project: state.project, clip, ...neighbours(clip), directions: directions.input.value, pictures }),
@@ -12537,14 +14505,15 @@ function openRewrite(clip) {
   });
 }
 
-function openWriteShots() {
-  const brief = plainField("Describe the video", "", {
+function openWriteShots(options = {}) {
+  const opts = options && typeof options === "object" && !(options instanceof Event) ? options : {};
+  const brief = plainField("Describe the video", opts.brief || "", {
     area: true,
     placeholder: "Who is in it, where it happens, what happens, and what is said. For example: a 20 second teaser for a seaside cafe opening at dawn.",
   });
   brief.input.classList.add("big");
-  const count = plainField("Shots", 4, { type: "number" });
-  const each = plainField("Seconds each", 5, { type: "number" });
+  const count = plainField("Shots", opts.count || 4, { type: "number" });
+  const each = plainField("Seconds each", opts.seconds || 5, { type: "number" });
   for (const [input, [low, high]] of [[count.input, writer.LIMITS.shots], [each.input, writer.LIMITS.seconds]]) {
     input.min = low;
     input.max = high;
@@ -12552,37 +14521,65 @@ function openWriteShots() {
   const numbers = document.createElement("div");
   numbers.className = "writer-numbers";
   numbers.append(count.wrap, each.wrap);
+  const selectedPlaced = opts.afterItemId
+    ? state.project.timeline.find((i) => i.id === opts.afterItemId) || null
+    : (state.item ? state.project.timeline.find((i) => i.id === state.item) || null : null);
+  const placementChoice = document.createElement("label");
+  placementChoice.className = "choice";
+  const placementLabel = document.createElement("span");
+  placementLabel.textContent = "Place on timeline";
+  const placementSelect = document.createElement("select");
+  const optEnd = document.createElement("option");
+  optEnd.value = "end";
+  optEnd.textContent = "At end of cut";
+  placementSelect.append(optEnd);
+  if (selectedPlaced) {
+    const optAfter = document.createElement("option");
+    optAfter.value = "after";
+    optAfter.textContent = "After " + (clipOf(selectedPlaced.clip)?.name || "selected clip");
+    optAfter.selected = opts.placement === "after";
+    placementSelect.append(optAfter);
+  }
+  placementChoice.append(placementLabel, placementSelect);
+  const fields = selectedPlaced ? [brief.wrap, numbers, placementChoice] : [brief.wrap, numbers];
   openWriter({
     title: "Write shots",
-    fields: [brief.wrap, numbers],
+    fields,
+    autoRun: Boolean(opts.autoRun && brief.input.value.trim()),
     go: "Write shots",
     use: (made) => (made ? "Add " + made.length + (made.length === 1 ? " clip" : " clips") : "Add clips"),
     run: async (pictures) => {
       if (!brief.input.value.trim()) throw new Error("Describe the video first.");
-      return writer.writeShots({ project: state.project, brief: brief.input.value, count: count.input.value, seconds: each.input.value, pictures });
+      const existingShots = opts.includeContext ? timelineShotContext(state.project) : [];
+      return writer.writeShots({
+        project: state.project,
+        brief: brief.input.value,
+        count: count.input.value,
+        seconds: each.input.value,
+        pictures,
+        existingShots,
+        placement: placementSelect.value,
+      });
     },
     show: (made) => made.map((shot) => shotCard(shot, shot.name)),
     apply: (made) => {
       checkpoint();
       const bin = selectedBin();
-      let first = null;
-      for (const shot of made) {
-        const clip = { id: uid("c"), name: shot.name, action: shot.action, camera: shot.camera, speaker: shot.speaker, dialogue: shot.dialogue,
-          sound: shot.sound, music: shot.music, seconds: shot.seconds, takes: [], active: null };
-        const cast = castIn(shot.action);
-        if (cast.length) clip.cast = cast;
-        if (bin) clip.bin = bin.id;
-        state.project.clips.push(clip);
-        placeOnTimeline(clip, sceneEnd());
-        first = first || clip;
-      }
-      state.clip = first.id;
+      const { firstClip, firstItem, placedAfter } = applyPlannedShots(made, {
+        placement: placementSelect.value,
+        afterItemId: selectedPlaced?.id || null,
+        binId: bin?.id || null,
+      });
+      if (!firstClip) return;
+      state.clip = firstClip.id;
       state.person = null;
-      state.item = state.project.timeline.find((item) => item.clip === first.id)?.id || null;
-      state.tab = "shot";
+      state.item = firstItem?.id || null;
+      if (state.tab !== "director") state.tab = "shot";
       save();
       renderAll();
-      toast("Added " + made.length + (made.length === 1 ? " clip" : " clips") + " at the end of the cut. Render all drafts to see them.");
+      toast("Added " + made.length + (made.length === 1 ? " clip" : " clips")
+        + (placedAfter ? " after the selected clip" : " at the end of the cut")
+        + ". Render all drafts to see them.");
     },
   });
 }
@@ -12607,12 +14604,13 @@ function rewriteButton(clip) {
 function writingSection() {
   const given = writer.settings();
   const set = writer.ready(given);
+  const preset = writer.activePreset();
   const shots = document.createElement("button");
   shots.className = "quiet wide";
   shots.dataset.key = "Write shots";
   shots.textContent = "Write shots";
   shots.title = "Describe the video, and a language model writes its shots as new clips";
-  shots.addEventListener("click", openWriteShots);
+  shots.addEventListener("click", () => openWriteShots());
   const setup = document.createElement("button");
   setup.className = "quiet wide";
   setup.dataset.key = "Writing setup";
@@ -12620,12 +14618,661 @@ function writingSection() {
   setup.addEventListener("click", () => openWriterSetup());
   const hint = document.createElement("p");
   hint.className = "hint";
-  hint.textContent = set ? "Writing uses " + given.model + (writer.provider(given.type).local ? ", run by this ComfyUI." : " on " + writer.provider(given.type).title + ", from this browser.")
+  hint.textContent = set
+    ? "Writing uses " + given.model
+      + (writer.provider(given.type).local ? ", run by this ComfyUI" : " on " + writer.provider(given.type).title + ", from this browser")
+      + (preset && preset.id !== "default" ? " · Director preset: " + preset.name : "") + "."
     : "A language model can write a video's shots, or rewrite one clip: a text model run by this ComfyUI, or any OpenAI-compatible endpoint, Anthropic, Gemini or Ollama.";
   const pair = document.createElement("div");
   pair.className = "pair buttons";
   pair.append(shots, setup);
   return section("Writing", [pair, hint], "pen");
+}
+
+/* Director workspace: single native inspector entry for frame/shot analysis,
+   prompt & cast description enhancement, timeline shot planning, and shareable instruction presets. */
+const directorState = {
+  folder: null,
+  focus: "",
+  includeFrame: true,
+  busy: false,
+  error: "",
+  status: "",
+  analysis: null,
+  brief: "",
+  count: 4,
+  seconds: 5,
+  placement: "end",
+  includeContext: true,
+};
+
+function syncDirectorFolder() {
+  if (directorState.folder === state.folder) return;
+  directorState.folder = state.folder;
+  directorState.busy = false;
+  directorState.error = "";
+  directorState.status = "";
+  directorState.analysis = null;
+}
+
+function hasViewerFrame() {
+  const video = [...document.querySelectorAll("#screen video.show")].pop();
+  return Boolean(video && video.readyState >= 2 && video.videoWidth);
+}
+
+function directorTargetClip(selectedClip = null) {
+  if (selectedClip) return selectedClip;
+  const atPlayhead = sorted().find((item) => state.playhead >= item.start && state.playhead < itemEnd(item));
+  return atPlayhead ? clipOf(atPlayhead.clip) || null : null;
+}
+
+function directorPlacedFor(clip, selectedPlaced = null) {
+  if (!clip) return null;
+  if (selectedPlaced && selectedPlaced.clip === clip.id) return selectedPlaced;
+  return state.project.timeline.find((i) => i.id === state.item && i.clip === clip.id)
+    || sorted().find((i) => i.clip === clip.id) || null;
+}
+
+function clipFindingsFor(clip, allFindings) {
+  if (!clip || !allFindings.length) return [];
+  const name = String(clip.name || "").trim();
+  const placed = sorted().filter((item) => item.clip === clip.id);
+  return allFindings.filter((row) => {
+    if (name && String(row.title || "").includes(name)) return true;
+    return placed.some((item) => row.frame >= item.start && row.frame <= itemEnd(item));
+  });
+}
+
+function downloadJsonFile(filename, payload) {
+  const blob = new Blob([JSON.stringify(payload, null, 2) + "\n"], { type: "application/json" });
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+function exportDirectorPreset(ids = null, filename = "h3-director-presets.json") {
+  const bundle = writer.exportPresets(ids);
+  const slug = bundle.presets.length === 1 ? bundle.presets[0].id : "presets";
+  downloadJsonFile(filename || ("h3-director-" + slug + ".json"), bundle);
+  toast("Exported " + bundle.presets.length + (bundle.presets.length === 1 ? " preset" : " presets") + " (instructions only, no keys or endpoints).");
+}
+
+async function importDirectorPresetsFromFile() {
+  const file = await pickFile($("directorPresetFile"));
+  if (!file) return;
+  try {
+    const text = await file.text();
+    const result = writer.importPresets(text, { activate: true });
+    const skipped = result.strippedKeys.length ? " Ignored non-instruction fields." : "";
+    toast("Imported " + result.imported.length + (result.imported.length === 1 ? " preset" : " presets") + "." + skipped);
+    renderInspector();
+  } catch (error) {
+    toast(error.message || "Could not import presets.", true);
+  }
+}
+
+function openDirectorPresetDialog(sourcePreset = null) {
+  const isNew = !sourcePreset;
+  const isBuiltin = Boolean(sourcePreset?.builtin);
+  const draft = {
+    id: isNew || isBuiltin ? "" : sourcePreset.id,
+    name: isNew ? "" : isBuiltin ? sourcePreset.name + " (Copy)" : sourcePreset.name,
+    summary: isNew ? "" : sourcePreset.summary || "",
+    instructions: {
+      shared: sourcePreset?.instructions?.shared || "",
+      planner: sourcePreset?.instructions?.planner || "",
+      enhancer: sourcePreset?.instructions?.enhancer || "",
+      analyzer: sourcePreset?.instructions?.analyzer || "",
+    },
+  };
+  const note = (text, bad = false) => writerNote(text, bad, "directorPresetResult");
+  $("directorPresetTitle").textContent = isNew
+    ? "New instruction preset"
+    : isBuiltin ? "Customize \"" + sourcePreset.name + "\"" : "Edit \"" + sourcePreset.name + "\"";
+
+  const nameField = plainField("Preset name", draft.name, { placeholder: "e.g. Moody Neo-Noir" });
+  nameField.input.maxLength = 80;
+  nameField.input.addEventListener("input", () => (draft.name = nameField.input.value));
+  const summaryField = plainField("Short description", draft.summary, { placeholder: "One line explaining when to use this preset" });
+  summaryField.input.maxLength = 240;
+  summaryField.input.addEventListener("input", () => (draft.summary = summaryField.input.value));
+  const sharedField = plainField("Shared direction (all tasks)", draft.instructions.shared, {
+    area: true,
+    placeholder: "Overall tone, visual grammar, and rules applied to planning, enhancement and analysis.",
+  });
+  sharedField.input.addEventListener("input", () => (draft.instructions.shared = sharedField.input.value));
+  const plannerField = plainField("Shot planning (Write shots)", draft.instructions.planner, {
+    area: true,
+    placeholder: "Beat pacing, coverage variety, and sequence structure when planning timeline shots.",
+  });
+  plannerField.input.addEventListener("input", () => (draft.instructions.planner = plannerField.input.value));
+  const enhancerField = plainField("Prompt & cast enhancement (Rewrite / Describe)", draft.instructions.enhancer, {
+    area: true,
+    placeholder: "How to tighten prompts, camera phrasing, dialogue, or cast visual descriptions.",
+  });
+  enhancerField.input.addEventListener("input", () => (draft.instructions.enhancer = enhancerField.input.value));
+  const analyzerField = plainField("Frame & shot analysis", draft.instructions.analyzer, {
+    area: true,
+    placeholder: "What to inspect first when reviewing frames, cuts, and timeline checks.",
+  });
+  analyzerField.input.addEventListener("input", () => (draft.instructions.analyzer = analyzerField.input.value));
+
+  $("directorPresetFields").replaceChildren(
+    nameField.wrap, summaryField.wrap, sharedField.wrap, plannerField.wrap, enhancerField.wrap, analyzerField.wrap,
+  );
+  note(isBuiltin ? "Built-in presets stay intact. Saving creates a custom copy you can edit and share." : "");
+
+  const delBtn = $("directorPresetDelete");
+  delBtn.hidden = isNew || isBuiltin;
+  delBtn.onclick = () => {
+    try {
+      writer.deleteCustomPreset(sourcePreset.id);
+      $("directorPreset").close();
+      renderInspector();
+      toast("Deleted preset \"" + sourcePreset.name + "\".");
+    } catch (error) {
+      note(error.message, true);
+    }
+  };
+  $("directorPresetExport").onclick = () => {
+    const cleanDraft = writer.sanitizePreset(draft);
+    if (!cleanDraft || !cleanDraft.name) return note("Give the preset a name before exporting.", true);
+    const payload = { format: writer.PRESET_FORMAT, version: 1, presets: [cleanDraft] };
+    downloadJsonFile("h3-director-" + cleanDraft.id + ".json", payload);
+    note("Exported instructions only (no provider settings or API keys).");
+  };
+  $("directorPresetSave").onclick = () => {
+    try {
+      const saved = writer.saveCustomPreset(draft, { activate: true });
+      $("directorPreset").close();
+      renderInspector();
+      toast("Saved preset \"" + saved.name + "\".");
+    } catch (error) {
+      note(error.message, true);
+    }
+  };
+  $("directorPreset").showModal();
+  nameField.input.focus();
+}
+
+function refreshDirectorChecks(allFindings = null) {
+  const host = $("directorChecksList");
+  if (!host || !state.project) return;
+  const hasTakes = state.project.timeline.some((item) => activeTake(clipOf(item.clip)));
+  if (!hasTakes) {
+    host.replaceChildren(Object.assign(document.createElement("p"), {
+      className: "hint",
+      textContent: "Timeline checks appear automatically as clips render.",
+    }));
+    return;
+  }
+  const found = allFindings || findings();
+  const target = directorTargetClip(clipOf(state.clip));
+  const mine = clipFindingsFor(target, found);
+  const prioritized = [...mine, ...found.filter((f) => !mine.includes(f))];
+  if (!prioritized.length) {
+    host.replaceChildren(Object.assign(document.createElement("p"), {
+      className: "director-check-clear",
+      textContent: checked() ? "Checks clear across rendered clips." : "Measuring rendered cuts and takes…",
+    }));
+    return;
+  }
+  const rows = prioritized.slice(0, 4).map((f) => {
+    const btn = checkRow(f);
+    btn.classList.add("director-check-row");
+    return btn;
+  });
+  const foot = document.createElement("div");
+  foot.className = "director-checks-foot";
+  const count = document.createElement("span");
+  count.className = "hint";
+  count.textContent = (mine.length && target ? mine.length + " on " + target.name + " · " : "") + found.length + " total";
+  foot.append(count);
+  if (found.length > 4) {
+    const openAll = document.createElement("button");
+    openAll.type = "button";
+    openAll.className = "quiet small";
+    openAll.textContent = "All checks";
+    openAll.addEventListener("click", () => $("checks").click());
+    foot.append(openAll);
+  }
+  host.replaceChildren(...rows, foot);
+}
+
+async function runDirectorAnalysis(targetClip) {
+  if (directorState.busy) return;
+  if (!writer.ready()) return openWriterSetup(() => runDirectorAnalysis(targetClip));
+  const folder = state.folder;
+  const frameTime = timecode(state.playhead);
+  directorState.busy = true;
+  directorState.error = "";
+  directorState.status = "Analyzing" + (targetClip ? " " + targetClip.name : " playhead frame") + "…";
+  renderInspector();
+  try {
+    const pictures = [];
+    for (const person of writerCast()) {
+      pictures.push({ label: "@" + person.name + ", a cast member: how they look", ...(await shrinkPicture(assetUrl(person))) });
+    }
+    let hadFrame = false;
+    let frameBlob = null;
+    if (directorState.includeFrame && hasViewerFrame()) {
+      frameBlob = await viewerPicture();
+      pictures.push({ label: "Current viewer frame at " + frameTime, ...(await shrinkPicture(frameBlob)) });
+      hadFrame = true;
+    }
+    const allFindings = state.project.timeline.some((item) => activeTake(clipOf(item.clip))) ? findings() : [];
+    const relevant = targetClip ? clipFindingsFor(targetClip, allFindings) : allFindings.slice(0, 6);
+    const nearby = targetClip ? neighbours(targetClip) : { before: null, after: null };
+    const result = await writer.analyzeShot({
+      project: state.project,
+      clip: targetClip,
+      before: nearby.before,
+      after: nearby.after,
+      findings: relevant,
+      focus: directorState.focus,
+      frameTime,
+      pictures,
+    });
+    if (folder !== state.folder) return;
+    const seen = writer.lastSeen();
+    directorState.analysis = {
+      clipId: targetClip?.id || null,
+      clipName: targetClip?.name || "Timeline frame",
+      frameTime,
+      hadFrame,
+      frameBlob,
+      result,
+      blind: seen.blind,
+    };
+    directorState.status = (seen.blind
+      ? "Analyzed from text alone (this model does not accept images)."
+      : hadFrame ? "Analyzed frame at " + frameTime + (targetClip ? " and " + targetClip.name : "") + "."
+      : "Analyzed " + (targetClip ? targetClip.name : "context") + ".") + freedNote(seen.freed);
+  } catch (error) {
+    directorState.error = String(error?.message || error || "Analysis failed.");
+    directorState.status = "";
+  } finally {
+    directorState.busy = false;
+    renderInspector();
+  }
+}
+
+function directorAnalysisCard(entry, targetClip) {
+  const card = document.createElement("div");
+  card.className = "director-card";
+  const head = document.createElement("div");
+  head.className = "director-card-head";
+  const title = document.createElement("b");
+  title.textContent = entry.clipName + " · " + entry.frameTime;
+  const clear = document.createElement("button");
+  clear.type = "button";
+  clear.className = "quiet small";
+  clear.textContent = "Clear";
+  clear.addEventListener("click", () => {
+    directorState.analysis = null;
+    directorState.status = "";
+    directorState.error = "";
+    renderInspector();
+  });
+  head.append(title, clear);
+  const summary = document.createElement("p");
+  summary.className = "director-summary";
+  summary.textContent = entry.result.summary;
+  card.append(head, summary);
+
+  const listBlock = (heading, items, cls = "") => {
+    if (!items?.length) return;
+    const label = document.createElement("h4");
+    label.className = "director-list-head " + cls;
+    label.textContent = heading;
+    const ul = document.createElement("ul");
+    ul.className = "director-list " + cls;
+    for (const item of items) {
+      const li = document.createElement("li");
+      li.textContent = item;
+      ul.append(li);
+    }
+    card.append(label, ul);
+  };
+  listBlock("Working well", entry.result.strengths, "good");
+  listBlock("Issues to address", entry.result.issues, "warn");
+  listBlock("Suggestions", entry.result.suggestions);
+
+  const actions = document.createElement("div");
+  actions.className = "director-card-actions";
+  const rewriteTarget = (entry.clipId && clipOf(entry.clipId)) || targetClip;
+  if (rewriteTarget && rewriteTarget.kind !== "footage" && !rewriteTarget.motion) {
+    const send = document.createElement("button");
+    send.type = "button";
+    send.className = "primary small";
+    send.textContent = "Send to Rewrite…";
+    send.title = "Open Rewrite pre-filled with this analysis direction";
+    send.addEventListener("click", () => {
+      const directions = entry.result.rewriteDirections || entry.result.suggestions.join(" ") || entry.result.summary;
+      const pictures = entry.frameBlob ? [{ blob: entry.frameBlob, name: "Frame at " + entry.frameTime }] : [];
+      openRewrite(rewriteTarget, { directions, pictures });
+    });
+    actions.append(send);
+  }
+  if (actions.childElementCount) card.append(actions);
+  return card;
+}
+
+function renderDirectorTab(panel, { clip = null, person = null, placed = null } = {}) {
+  if (!state.project) {
+    panel.replaceChildren();
+    return;
+  }
+  syncDirectorFolder();
+  const given = writer.settings();
+  const modelReady = writer.ready(given);
+  const presets = writer.listPresets();
+  const active = writer.activePreset();
+  const targetClip = directorTargetClip(clip);
+  const targetPlaced = directorPlacedFor(targetClip, placed);
+  const frameAvailable = hasViewerFrame();
+
+  // Header
+  const head = document.createElement("div");
+  head.className = "inspector-head";
+  const title = document.createElement("h2");
+  title.textContent = "Director";
+  const statusLine = document.createElement("p");
+  statusLine.className = "status";
+  statusLine.textContent = [
+    targetClip ? "Focus: " + targetClip.name : (state.project.clips.length + (state.project.clips.length === 1 ? " clip" : " clips")),
+    "Playhead " + timecode(state.playhead),
+    active.id !== "default" ? active.name : "Default preset",
+  ].join(" · ");
+  const modelRow = settingRow(
+    "model",
+    "Model",
+    modelReady ? given.model + " (" + writer.provider(given.type).title + ")" : "Not configured",
+    () => openWriterSetup(() => renderInspector()),
+    modelReady ? "Change" : "Set up",
+    "Configure the language model used for Director analysis, Rewrite, Write shots and Describe cast",
+  );
+  head.append(title, statusLine, modelRow);
+
+  // 1. Shareable instruction presets
+  const presetChoice = document.createElement("label");
+  presetChoice.className = "choice";
+  const presetLabel = document.createElement("span");
+  presetLabel.textContent = "Preset";
+  const presetSelect = document.createElement("select");
+  presetSelect.dataset.key = "Director preset";
+  for (const row of presets) {
+    const opt = document.createElement("option");
+    opt.value = row.id;
+    opt.textContent = row.name + (row.builtin ? "" : " (Custom)");
+    opt.selected = row.id === active.id;
+    presetSelect.append(opt);
+  }
+  presetSelect.addEventListener("change", () => {
+    writer.setActivePreset(presetSelect.value);
+    renderInspector();
+  });
+  presetChoice.append(presetLabel, presetSelect);
+
+  const presetSummary = document.createElement("p");
+  presetSummary.className = "hint";
+  presetSummary.textContent = active.summary || "Custom instruction preset (stored in this browser; instructions only).";
+
+  const presetActions = document.createElement("div");
+  presetActions.className = "director-actions";
+  const editPreset = document.createElement("button");
+  editPreset.type = "button";
+  editPreset.className = "quiet small";
+  editPreset.textContent = active.builtin ? "Customize…" : "Edit…";
+  editPreset.addEventListener("click", () => openDirectorPresetDialog(active));
+  const newPreset = document.createElement("button");
+  newPreset.type = "button";
+  newPreset.className = "quiet small";
+  newPreset.textContent = "New…";
+  newPreset.addEventListener("click", () => openDirectorPresetDialog(null));
+  const importBtn = document.createElement("button");
+  importBtn.type = "button";
+  importBtn.className = "quiet small";
+  importBtn.textContent = "Import";
+  importBtn.title = "Import shareable instruction preset JSON (never changes provider settings or keys)";
+  importBtn.addEventListener("click", importDirectorPresetsFromFile);
+  const exportBtn = document.createElement("button");
+  exportBtn.type = "button";
+  exportBtn.className = "quiet small";
+  exportBtn.textContent = "Export";
+  exportBtn.title = "Export active preset as JSON (instructions only, no credentials)";
+  exportBtn.addEventListener("click", () => exportDirectorPreset([active.id], "h3-director-" + active.id + ".json"));
+  presetActions.append(editPreset, newPreset, importBtn, exportBtn);
+  const presetSection = section("Instruction presets", [presetChoice, presetSummary, presetActions], "settings");
+
+  // 2. Frame & shot analysis + live timeline checks
+  const analysisMeta = document.createElement("p");
+  analysisMeta.className = "hint";
+  analysisMeta.textContent = (targetClip ? "Target: " + targetClip.name : "No clip selected")
+    + " · " + (frameAvailable ? "Viewer frame ready at " + timecode(state.playhead) : "No rendered frame at playhead");
+  const focusField = plainField("Question or focus (optional)", directorState.focus, {
+    placeholder: "e.g. Check lighting continuity, framing or pacing",
+  });
+  focusField.input.addEventListener("input", () => (directorState.focus = focusField.input.value));
+  const attachFrame = document.createElement("label");
+  attachFrame.className = "check director-check-toggle";
+  const attachFrameBox = document.createElement("input");
+  attachFrameBox.type = "checkbox";
+  attachFrameBox.checked = directorState.includeFrame;
+  attachFrameBox.addEventListener("change", () => (directorState.includeFrame = attachFrameBox.checked));
+  const attachFrameText = document.createElement("span");
+  attachFrameText.textContent = "Attach current playhead frame when rendered";
+  attachFrame.append(attachFrameBox, attachFrameText);
+
+  const analyzeBtns = document.createElement("div");
+  analyzeBtns.className = "pair buttons";
+  const analyzeBtn = document.createElement("button");
+  analyzeBtn.type = "button";
+  analyzeBtn.className = "primary wide";
+  analyzeBtn.disabled = directorState.busy;
+  analyzeBtn.textContent = directorState.busy
+    ? "Analyzing…"
+    : (frameAvailable && directorState.includeFrame ? "Analyze frame & shot" : "Analyze shot");
+  analyzeBtn.addEventListener("click", () => runDirectorAnalysis(targetClip));
+  const rateBtn = document.createElement("button");
+  rateBtn.type = "button";
+  rateBtn.className = "quiet wide";
+  rateBtn.textContent = "Rate range…";
+  rateBtn.title = "Rate the timeline or marked In/Out range against a rubric with Gemini";
+  rateBtn.addEventListener("click", openRater);
+  analyzeBtns.append(analyzeBtn, rateBtn);
+
+  const analysisParts = [analysisMeta, focusField.wrap, attachFrame, analyzeBtns];
+  if (directorState.error) {
+    const err = document.createElement("p");
+    err.className = "hint bad";
+    err.textContent = directorState.error;
+    analysisParts.push(err);
+  } else if (directorState.status) {
+    const note = document.createElement("p");
+    note.className = "hint";
+    note.textContent = directorState.status;
+    analysisParts.push(note);
+  }
+  if (directorState.analysis) analysisParts.push(directorAnalysisCard(directorState.analysis, targetClip));
+  const checksSub = document.createElement("div");
+  checksSub.id = "directorChecksList";
+  checksSub.className = "director-checks";
+  analysisParts.push(checksSub);
+  const analysisSection = section("Frame & shot analysis", analysisParts, "picture");
+
+  // 3. Description & prompt enhancement
+  const enhanceParts = [];
+  if (targetClip && targetClip.kind !== "footage" && !targetClip.motion) {
+    const excerpt = document.createElement("p");
+    excerpt.className = "director-excerpt";
+    const actionText = String(targetClip.action || "").trim();
+    excerpt.textContent = actionText
+      ? targetClip.name + ": " + (actionText.length > 140 ? actionText.slice(0, 140) + "…" : actionText)
+      : targetClip.name + " has no prompt yet.";
+    const rewriteBtn = document.createElement("button");
+    rewriteBtn.type = "button";
+    rewriteBtn.className = "quiet wide";
+    rewriteBtn.append(icon("sparkle"), actionText ? "Rewrite / enhance " + targetClip.name + "…" : "Write " + targetClip.name + "…");
+    rewriteBtn.addEventListener("click", () => openRewrite(targetClip));
+
+    const quickRow = document.createElement("div");
+    quickRow.className = "director-actions";
+    for (const [label, dir] of [
+      ["Tighten", "Tighten the visual action and remove filler while keeping the subject, setting and dialogue."],
+      ["Stronger camera", "Strengthen the framing and camera movement so the shot reads clearly in one continuous take."],
+      ["Match continuity", "Align wardrobe, lighting, setting details and motion flow with the neighboring shots."],
+    ]) {
+      const chip = document.createElement("button");
+      chip.type = "button";
+      chip.className = "quiet small";
+      chip.textContent = label;
+      chip.addEventListener("click", () => openRewrite(targetClip, { directions: dir }));
+      quickRow.append(chip);
+    }
+    const allFound = state.project.timeline.some((item) => activeTake(clipOf(item.clip))) ? findings() : [];
+    const mine = clipFindingsFor(targetClip, allFound);
+    if (mine.length) {
+      const fixBtn = document.createElement("button");
+      fixBtn.type = "button";
+      fixBtn.className = "quiet small";
+      fixBtn.textContent = "Fix " + mine.length + (mine.length === 1 ? " check" : " checks") + "…";
+      fixBtn.addEventListener("click", () => {
+        const dir = "Address these timeline check findings: " + mine.map((f) => f.title + (f.detail ? " (" + f.detail + ")" : "")).join("; ");
+        openRewrite(targetClip, { directions: dir });
+      });
+      quickRow.append(fixBtn);
+    }
+    enhanceParts.push(excerpt, rewriteBtn, quickRow);
+  } else {
+    const emptyNote = document.createElement("p");
+    emptyNote.className = "hint";
+    emptyNote.textContent = targetClip
+      ? targetClip.name + " is imported footage or motion transfer. Select a generated shot clip to rewrite its prompt."
+      : "Select a clip in the Clips panel or on the timeline to enhance or rewrite its shot prompt.";
+    enhanceParts.push(emptyNote);
+  }
+
+  const visualCast = (state.project.cast || []).filter((c) => c.file || (person && c.id === person.id));
+  if (visualCast.length) {
+    const castLabel = document.createElement("p");
+    castLabel.className = "director-subhead";
+    castLabel.textContent = "Cast descriptions";
+    const castList = document.createElement("div");
+    castList.className = "director-cast-list";
+    for (const member of visualCast.slice(0, 6)) {
+      const row = document.createElement("div");
+      row.className = "director-cast-row";
+      const label = document.createElement("span");
+      label.className = "director-cast-name";
+      label.textContent = "@" + member.name;
+      const stateBadge = document.createElement("span");
+      stateBadge.className = "director-cast-state";
+      stateBadge.textContent = String(member.description || "").trim() ? "Described" : "Needs description";
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.className = "quiet small";
+      openBtn.textContent = "Describe…";
+      openBtn.title = "Open " + member.name + " in Cast Studio to describe from reference pictures";
+      openBtn.addEventListener("click", () => openPerson(member.id));
+      row.append(label, stateBadge, openBtn);
+      castList.append(row);
+    }
+    enhanceParts.push(castLabel, castList);
+  }
+  const enhanceSection = section("Description & prompt enhancement", enhanceParts, "sparkle");
+
+  // 4. Plan shots on timeline
+  const briefField = plainField("Scene or beat brief", directorState.brief, {
+    area: true,
+    placeholder: "Describe the sequence or next beats to plan onto the timeline. Type @ to mention cast.",
+  });
+  briefField.input.dataset.castMention = "all";
+  briefField.input.addEventListener("input", () => (directorState.brief = briefField.input.value));
+
+  const countField = plainField("Shots", directorState.count, { type: "number" });
+  const secondsField = plainField("Seconds each", directorState.seconds, { type: "number" });
+  for (const [input, [low, high]] of [[countField.input, writer.LIMITS.shots], [secondsField.input, writer.LIMITS.seconds]]) {
+    input.min = low;
+    input.max = high;
+  }
+  countField.input.addEventListener("input", () => (directorState.count = Number(countField.input.value) || 4));
+  secondsField.input.addEventListener("input", () => (directorState.seconds = Number(secondsField.input.value) || 5));
+  const numGrid = document.createElement("div");
+  numGrid.className = "writer-numbers";
+  numGrid.append(countField.wrap, secondsField.wrap);
+
+  const planParts = [briefField.wrap, numGrid];
+  if (targetPlaced) {
+    const placeChoice = document.createElement("label");
+    placeChoice.className = "choice";
+    const placeLabel = document.createElement("span");
+    placeLabel.textContent = "Placement";
+    const placeSelect = document.createElement("select");
+    const optEnd = document.createElement("option");
+    optEnd.value = "end";
+    optEnd.textContent = "Append at end";
+    optEnd.selected = directorState.placement !== "after";
+    const optAfter = document.createElement("option");
+    optAfter.value = "after";
+    optAfter.textContent = "Insert after " + targetClip.name;
+    optAfter.selected = directorState.placement === "after";
+    placeSelect.append(optEnd, optAfter);
+    placeSelect.addEventListener("change", () => (directorState.placement = placeSelect.value));
+    placeChoice.append(placeLabel, placeSelect);
+    planParts.push(placeChoice);
+  }
+  if (state.project.timeline.length) {
+    const ctxWrap = document.createElement("label");
+    ctxWrap.className = "check director-check-toggle";
+    const ctxBox = document.createElement("input");
+    ctxBox.type = "checkbox";
+    ctxBox.checked = directorState.includeContext;
+    ctxBox.addEventListener("change", () => (directorState.includeContext = ctxBox.checked));
+    const ctxSpan = document.createElement("span");
+    ctxSpan.textContent = "Keep continuity with existing timeline shots";
+    ctxWrap.append(ctxBox, ctxSpan);
+    planParts.push(ctxWrap);
+  }
+
+  const planActions = document.createElement("div");
+  planActions.className = "pair buttons";
+  const planBtn = document.createElement("button");
+  planBtn.type = "button";
+  planBtn.className = "primary wide";
+  planBtn.textContent = "Plan shots…";
+  planBtn.title = "Open Write shots with this brief and active Director preset, preview each shot, and place on the timeline";
+  planBtn.addEventListener("click", () => openWriteShots({
+    brief: directorState.brief,
+    count: directorState.count,
+    seconds: directorState.seconds,
+    placement: targetPlaced ? directorState.placement : "end",
+    afterItemId: targetPlaced?.id || null,
+    includeContext: Boolean(state.project.timeline.length && directorState.includeContext),
+    autoRun: Boolean(directorState.brief.trim() && writer.ready()),
+  }));
+  planActions.append(planBtn);
+  const unrendered = state.project.timeline.some((item) => {
+    const c = clipOf(item.clip);
+    return c && c.kind !== "footage" && !c.takes.length && String(c.action || "").trim();
+  });
+  if (unrendered) {
+    const renderDrafts = document.createElement("button");
+    renderDrafts.type = "button";
+    renderDrafts.className = "quiet wide";
+    renderDrafts.textContent = "Render drafts";
+    renderDrafts.title = "Queue draft renders for planned timeline clips without takes";
+    renderDrafts.addEventListener("click", () => renderTimelineClips("draft"));
+    planActions.append(renderDrafts);
+  }
+  planParts.push(planActions);
+  const planSection = section("Plan shots on timeline", planParts, "timeline");
+
+  panel.replaceChildren(head, presetSection, analysisSection, enhanceSection, planSection);
+  refreshDirectorChecks();
 }
 
 $("panelDialogClose").addEventListener("click", () => $("panelDialog").close());
@@ -12637,6 +15284,7 @@ $("panelDialog").addEventListener("close", () => {
 });
 $("writerClose").addEventListener("click", () => $("writer").close());
 $("writerSetupClose").addEventListener("click", () => $("writerSetup").close());
+$("directorPresetClose").addEventListener("click", () => $("directorPreset").close());
 $("raterClose").addEventListener("click", () => $("rater").close());
 
 function placePlayhead() {
@@ -12768,6 +15416,10 @@ function removeSelected() {
     removeEffect(state.effect);
     return;
   }
+  if (state.caption && !state.item) {
+    removeCaption(state.caption);
+    return;
+  }
   if (!state.item) {
     toast("Select a clip or a gap on the timeline first.");
     return;
@@ -12809,6 +15461,7 @@ function itemActions(item) {
     ? [finishRow] : [];
   const render = clip.kind === "footage" ? [] : [
     act("Render draft", () => renderClip(clip, "draft"), { off: busy ? clip.name + " is rendering" : "" }),
+    act("Seed Hunt", () => openSeedHunt(clip), { off: busy ? clip.name + " is rendering" : "" }),
     act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     finishRow,
     "-",
@@ -12837,6 +15490,7 @@ function clipActions(clip) {
     ? [finishRow] : [];
   const render = clip.kind === "footage" ? [] : [
     act("Render draft", () => renderClip(clip, "draft"), { off: busy ? clip.name + " is rendering" : "" }),
+    act("Seed Hunt", () => openSeedHunt(clip), { off: busy ? clip.name + " is rendering" : "" }),
     act("Render final", () => renderClip(clip, "final"), { off: busy ? clip.name + " is rendering" : "" }),
     finishRow,
     "-",
@@ -12880,7 +15534,14 @@ function viewerActions() {
       revealInspectorControl(".capture-mid-guide")?.click();
     }, { off: off || (frame === null || frame < first || frame > last ? "Move the playhead to an interior frame of this shot" : "") }));
   }
-  rows.push("-", act("Note on this frame", startNote, { key: "N", off: compared ? "Finish comparing takes first" : shown ? "" : "The viewer shows no rendered frame" }));
+  const viewClip = viewing() || clipOf(itemAt(state.playhead)?.clip);
+  const viewItem = viewing() ? null : leading(state.playhead);
+  const maskOff = compared ? "Finish comparing takes first"
+    : !viewClip || !activeTake(viewClip) ? "The viewer shows no rendered take"
+    : jobFor(viewClip.id) ? "The clip is rendering"
+    : activeTake(viewClip).frames < 2 * FPS ? "This take is shorter than 2 seconds" : "";
+  rows.push("-", act("Mask region & edit with prompt…", () => openPromptEdit(viewClip, viewItem, { scope: "region", drawImmediately: true }), { off: maskOff }));
+  rows.push(act("Note on this frame", startNote, { key: "N", off: compared ? "Finish comparing takes first" : shown ? "" : "The viewer shows no rendered frame" }));
   return rows;
 }
 
@@ -12977,6 +15638,16 @@ function actionsAt(target, x) {
     selectEffect(effect.id);
     return { title: effect.name, rows: [act("Render", () => renderEffectTake(effect.id), { off: fx.rendering ? "A VFX clip is rendering" : "" }), "-",
       act("Remove from the VFX lane", () => removeEffect(effect.id), { key: "Delete" })] };
+  }
+  const capBlock = target.closest("#laneCap [data-caption]");
+  if (capBlock) {
+    const cue = captionOf(capBlock.dataset.caption);
+    if (!cue) return null;
+    selectCaption(cue.id);
+    return { title: "Caption · " + timecode(cue.start), rows: [
+      act("Edit caption", () => selectCaption(cue.id, { focusText: true, jump: true })),
+      act("Go to caption", () => { setSource(null); seek(cue.start); }), "-",
+      act("Delete caption", () => removeCaption(cue.id), { key: "Delete", danger: true })] };
   }
   const sound = target.closest("[data-sound]");
   if (sound) {
@@ -13079,16 +15750,17 @@ const byId = (id, label) => buttonAction($(id), label);
 
 function timelineSurfaceActions(target, x) {
   const head = target.closest(".tl-head");
-  const lanes = [$("ruler"), $("laneStyle"), $("laneX"), $("laneV"), $("laneA"), ...$("tlContent").querySelectorAll(".lane.extra")];
+  const lanes = [$("ruler"), $("laneStyle"), $("laneX"), $("laneCap"), $("laneV"), $("laneA"), ...$("tlContent").querySelectorAll(".lane.extra")];
   const lane = head ? lanes[[...head.parentElement.children].indexOf(head)] : target.closest(".lane, .ruler");
   const frame = Number.isFinite(x) && !head && target.closest("#tlContent")
     ? Math.max(0, Math.min(sceneEnd(), Math.floor((x - $("tlContent").getBoundingClientRect().left) / state.zoom))) : state.playhead;
   const move = () => { setSource(null); seek(frame); };
   const at = (label, run) => act(label, () => { move(); run(); });
   const timeline = [act("Move playhead here", move), at("Mark In here", markIn), at("Mark Out here", markOut), byId("fit", "Fit timeline")];
-  if (!lane) return { title: "Timeline", rows: [byId("generate", "Generate from selection"), byId("addSound", "Add sound"), byId("addEffect", "Add VFX"), ...timeline] };
+  if (!lane) return { title: "Timeline", rows: [byId("generate", "Generate from selection"), byId("addSound", "Add sound"), byId("addEffect", "Add VFX"), byId("addCaption", "Captions"), ...timeline] };
   if (lane === $("ruler")) return { title: "Timeline ruler", rows: timeline };
   if (lane === $("laneX")) return { title: "VFX lane", rows: [at("Add VFX here", addEffect), ...timeline] };
+  if (lane === $("laneCap")) return { title: "Captions lane", rows: [at("Add caption here", () => addCaptionAt(frame)), act("Open Captions panel", openCaptionsTab), ...timeline] };
   if (lane === $("laneStyle")) return { title: "Look lane", rows: [at("Add style marker here", addStyleMarker), ...timeline] };
   if (lane.classList.contains("a")) {
     const track = lane === $("laneA") ? 0 : Number(lane.dataset.lane) + 1;
@@ -13592,6 +16264,7 @@ function cutShape() {
 function showFrame() {
   showPicture();
   previewEffect();
+  if (typeof previewCaption === "function") previewCaption();
   showRange();
 }
 
@@ -13751,6 +16424,7 @@ function tick(now) {
   syncSounds();
   setMix(front, front._mix ?? 1, item);
   previewEffect();
+  if (typeof previewCaption === "function") previewCaption();
 
   const coming = incoming(state.playhead);
   if (coming && coming !== item && sourceOf(coming)) {
@@ -13936,6 +16610,54 @@ function finishDraft(clip, item) {
   const part = range?.partial ? { in: range.a, out: range.b } : undefined;
   return renderClip(clip, "finish", undefined, undefined, undefined, undefined, part);
 }
+
+let seedHuntTarget = null;
+
+function openSeedHunt(clip) {
+  if (jobFor(clip.id) || $("seedHuntSubmit").disabled) return;
+  if (!clip.action?.trim() && !clip.motion) {
+    toast("Describe what happens in " + clip.name + " before starting Seed Hunt.", true);
+    return;
+  }
+  seedHuntTarget = { folder: state.folder, clip: clip.id };
+  $("seedHuntShot").textContent = clip.name;
+  $("seedHuntCount").value = "4";
+  $("seedHuntStatus").textContent = "";
+  $("seedHunt").showModal();
+}
+
+$("seedHuntClose").addEventListener("click", () => $("seedHunt").close());
+$("seedHuntForm").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const submit = $("seedHuntSubmit");
+  if (submit.disabled || !seedHuntTarget) return;
+  const { folder, clip } = seedHuntTarget;
+  const count = $("seedHuntCount").valueAsNumber;
+  const status = $("seedHuntStatus");
+  submit.disabled = true;
+  status.textContent = "Queueing drafts…";
+  try {
+    await flush();
+    if (folder !== state.folder) return;
+    const result = await postJson("/project/" + folder + "/render/seed-hunt", { clip, count, client_id: clientId });
+    if (folder !== state.folder) return;
+    if (result.project.revision >= state.project.revision) {
+      for (const job of result.jobs) state.jobs.set(job.id, { ...job, step: 0, max: 0, progress: 0 });
+      if (!unsaved()) adopt(result.project);
+    }
+    updateQueue(true);
+    renderAll();
+    $("seedHunt").close();
+    toast(result.error
+      ? "Queued " + result.jobs.length + " of " + count + " drafts. " + result.error
+      : "Queued " + result.jobs.length + " Seed Hunt drafts. Find them in Takes as they finish.", Boolean(result.error));
+  } catch (error) {
+    if (folder === state.folder && $("seedHunt").open) status.textContent = error.message;
+    else toast(error.message, true);
+  } finally {
+    submit.disabled = false;
+  }
+});
 
 async function renderClip(clip, quality, detail, upscaler, edit, seed, part) {
   const folder = state.folder;
@@ -14140,6 +16862,7 @@ async function openProject(folder) {
   await flush();
   if (state.playing) setPlaying(false);
   state.folder = folder;
+  resetGradePreviewState(folder);
   trackMix.clear();
   trackDisplay.clear();
   audioTrackMode = null;
@@ -14150,6 +16873,7 @@ async function openProject(folder) {
   state.clip = null;
   state.item = null;
   state.bin = null;
+  state.caption = null;
   setSource(null);
   loadFolded();
   state.playhead = 0;
@@ -14954,9 +17678,30 @@ $("projectDelete").addEventListener("click", async () => {
 
 $("newClip").addEventListener("click", addClip);
 $("addEffect").addEventListener("click", addEffect);
+$("addCaption").addEventListener("click", openCaptionsTab);
+$("captionLaneHead").addEventListener("click", openCaptionsTab);
+$("srtFile").addEventListener("change", () => {
+  const file = $("srtFile").files?.[0];
+  if (file) importSrtFile(file);
+});
+$("captionFontFile").addEventListener("change", () => {
+  const file = $("captionFontFile").files?.[0];
+  if (file) uploadCaptionFontFile(file);
+});
+if (typeof ResizeObserver !== "undefined" && $("screenStage")) {
+  new ResizeObserver(() => previewCaption()).observe($("screenStage"));
+}
 $("addStyleMarker").addEventListener("click", () => addStyleMarker());
 $("addCast").addEventListener("click", addCastMember);
 $("addVoice").addEventListener("click", addVoiceMember);
+$("voiceLabOpen").addEventListener("click", () => {
+  $("castMenu").hidePopover?.();
+  void openVoiceLab(state.person);
+});
+$("referenceLab").addEventListener("click", () => {
+  $("castMenu").hidePopover?.();
+  spritesRoom.openReferenceLab(state.person);
+});
 $("addFromCatalog").addEventListener("click", () => {
   $("castMenu").hidePopover?.();
   openCatalog();
@@ -15148,12 +17893,19 @@ async function openExporter() {
     if (current.missing) notes.push(current.missing + (current.missing === 1 ? " clip has no rendered picture." : " clips have no rendered picture."));
     if (current.gaps) notes.push(current.gaps + (current.gaps === 1 ? " gap in the picture." : " gaps in the picture."));
     if (current.effects_stale) notes.push("Some effects were rendered before the picture below changed.");
+    if (current.grade) notes.push("Post-render color grade: " + current.grade + ".");
     $("exporterSummary").textContent = timecode(current.frames) + " (" + current.seconds + " seconds), " + current.clips + (current.clips === 1 ? " clip" : " clips") + ", with sound, as an MP4.";
     $("exporterNotes").replaceChildren(...notes.map((text) => {
       const li = document.createElement("li");
       li.textContent = text;
       return li;
     }));
+    const hasCaps = Boolean(current.captions);
+    $("exporterCaptionsRow").hidden = !hasCaps;
+    if (hasCaps) {
+      $("exporterCaptions").checked = current.captions_burn_in !== false;
+      $("exporterCaptionsLabel").textContent = "Burn in " + current.captions + (current.captions === 1 ? " caption" : " captions");
+    }
   };
   scope.onchange();
   scope.dataset.range = JSON.stringify(span);
@@ -15182,6 +17934,7 @@ async function runExport() {
     const made = await postJson("/project/" + state.folder + "/export", {
       scale: Number($("exporterScale").value), quality: $("exporterQuality").value, name: $("exporterName").value.trim(),
       ...($("exporterSpan").value === "range" ? { range: JSON.parse($("exporterSpan").dataset.range) } : {}),
+      ...(!$("exporterCaptionsRow").hidden ? { captions: $("exporterCaptions").checked } : {}),
     });
     link.href = viewUrl(made.filename, made.subfolder);
     link.setAttribute("download", made.filename);
@@ -15438,6 +18191,7 @@ function applyViewerZoom() {
   }
   if ($("viewerZoomOut")) $("viewerZoomOut").disabled = viewerZoom.scale <= 1;
   if ($("viewerZoomIn")) $("viewerZoomIn").disabled = viewerZoom.scale >= maxScale - 0.01;
+  paintEditMaskOverlay();
 }
 function setViewerZoom(nextScale, clientX = null, clientY = null) {
   const screen = $("screen");
@@ -15655,6 +18409,11 @@ $("laneV").addEventListener("pointerdown", (event) => {
 window.addEventListener("keydown", (event) => {
   if (event.defaultPrevented) return;
   if (spritesRoom.isOpen()) return;
+  if (event.key === "Escape" && editMaskSession) {
+    if (document.querySelector("dialog[open], [popover]:popover-open")) return;
+    closeEditMaskInViewer(Boolean(editMaskSession.reopenDialog));
+    return;
+  }
   if (event.key === "Escape" && noting.active) {
     if (document.querySelector("dialog[open], [popover]:popover-open")) return;
     closeNote();
@@ -15677,7 +18436,7 @@ window.addEventListener("keydown", (event) => {
       closeComparison();
       return;
     }
-    if (state.clip || state.item || state.person || state.bin || state.gap || state.sound || state.effect) selectClip(null);
+    if (state.clip || state.item || state.person || state.bin || state.gap || state.sound || state.effect || state.caption) selectClip(null);
     else if (currentRange()) setRange(null, null);
   } else if (event.code === "Space") {
     event.preventDefault();
@@ -15820,6 +18579,7 @@ function drawShape(ctx, shape, rect, scale, faint = false) {
 
 // Called with every new frame in the viewer: the notes on this frame, and the one being written.
 function drawNotes() {
+  paintEditMaskOverlay();
   const layer = $("noteLayer");
   if (!layer || !state.project) return;
   const screen = $("screen");
@@ -15892,6 +18652,7 @@ function fitNoteBox() {
 }
 
 function startNote() {
+  if (editMaskSession) closeEditMaskInViewer(false);
   if (state.comparison) {
     toast("Finish comparing takes before adding a frame note.", true);
     return;
@@ -16352,25 +19113,35 @@ const spritesRoom = installSprites({
     return api("/project/" + encodeURIComponent(state.folder) + "/props");
   },
   addPropToCast(actorId, asset, view) {
-    const person = (state.project.cast || []).find((p) => p.id === actorId);
-    if (!person) return;
-    checkpoint();
     const entry = { file: asset.file, subfolder: asset.subfolder || "" };
     if (view) entry.view = view;
-    if (!person.file) {
-      Object.assign(person, entry);
-    } else {
-      const existing = (person.pictures || []).find((p) => p.file === entry.file && (p.subfolder || "") === entry.subfolder);
-      if (existing) {
-        if (view) existing.view = view;
-        else delete existing.view;
-      } else {
-        person.pictures = [...(person.pictures || []), entry].slice(0, CAST_PICTURES - 1);
-      }
+    if (!actorId) {
+      checkpoint();
+      const base = entry.file.replace(/_\d+_?\.[^.]+$|\.[^.]+$/g, "").replaceAll("_", " ");
+      const person = { id: uid("p"), name: uniqueCastName(base || "Character"), description: "", ...entry };
+      (state.project.cast ||= []).push(person);
+      setCollectionOpen("cast", true);
+      state.person = person.id;
+      state.clip = state.item = null;
+      save();
+      renderAll();
+      toast(person.name + " added to Cast.");
+      return;
     }
+    const person = (state.project.cast || []).find((p) => p.id === actorId);
+    if (!person) return;
+    const pics = castPicturesOf(person);
+    const existing = pics.findIndex((pic) => pic.file === entry.file && pic.subfolder === entry.subfolder);
+    if (existing < 0 && pics.length >= CAST_PICTURES) {
+      toast(person.name + " already has " + CAST_PICTURES + " reference pictures.", true);
+      return;
+    }
+    checkpoint();
+    if (existing < 0) appendCastPictures(person, [entry]);
+    else if (view) setCastPictureView(person, existing, view);
     save();
     void flush();
-    renderCast();
+    renderAll();
     toast("Added " + asset.file + (view ? " (" + view + ")" : "") + " to " + person.name + ".");
   },
   async queueProp(payload) {

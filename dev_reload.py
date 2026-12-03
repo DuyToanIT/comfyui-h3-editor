@@ -9,8 +9,8 @@ import importlib
 import logging
 import sys
 
-MODULES = ("sprite", "h3image", "motion_replace", "policy", "holds", "twins", "latent_writer", "prompting", "h3lora", "media", "looks", "style_timeline", "ggml_dequant", "ggml_ops", "hyperflow", "seq_connector", "clipproj", "patches", "project", "cuts", "listen", "lips", "scene", "detail", "judge", "archive",
-           "hold_cache", "editor_api", "nodes", "preview")
+MODULES = ("sprite", "h3image", "motion_replace", "video_edit", "policy", "holds", "twins", "latent_writer", "prompting", "h3lora", "media", "looks", "style_timeline", "ggml_dequant", "ggml_ops", "hyperflow", "seq_connector", "clipproj", "patches", "grading", "captions", "project", "cuts", "listen", "lips", "scene", "detail", "judge", "archive",
+           "hold_cache", "voice_lab", "editor_api", "nodes", "preview")
 
 
 def install(package):
