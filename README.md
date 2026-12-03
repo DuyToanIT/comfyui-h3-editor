@@ -382,6 +382,16 @@ only finals, in the current project. **Finish draft** can redraw a small draft
 at Large, Medium or a custom final size as well as Full; it needs the latent
 upscaler. Sharp uses a separate video-upscaling path and needs a new final.
 
+**Two local ComfyUI instances.** To share batch drafts, batch finals and Seed
+Hunt across two GPUs, set `H3TAKE_WORKER_PORT` to the second ComfyUI's localhost
+port and `H3TAKE_WORKER_OUTPUT` to its absolute output directory in the primary
+ComfyUI's launch environment. Run the second instance on the same host, with
+matching H3 nodes and model files and a separate output directory. The worker's
+ComfyUI must accept a client-supplied prompt UUID. Open the editor on the primary
+instance to manage the project. Render Queue identifies the worker's jobs, and
+the primary imports each completed take and its latent cache. The viewer shows
+live previews from the primary GPU. The worker reports progress in Render Queue.
+
 **Seed Hunt.** In **Takes** or a generated clip's context menu, choose **Seed
 Hunt** and queue two to eight drafts of the same shot with different seeds.
 The cut keeps its selected take, or uses the first successful draft for a new

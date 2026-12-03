@@ -16771,6 +16771,22 @@ function onBinary(buffer) {
 }
 
 function onMessage({ type, data }) {
+  if (type === "h3take_worker_progress") {
+    const workerJob = state.jobs.get(data.prompt_id);
+    if (data.event === "progress") {
+      if (workerJob && data.max > 0 && isSteppedNode(data.node)) {
+        workerJob.step = data.value;
+        workerJob.max = data.max;
+        workerJob.progress = Math.max(0, Math.min(1, data.value / data.max));
+        workerJob.stage = stageForNode(data.node) || "Rendering on worker";
+        updateQueue(false);
+      }
+    } else {
+      if (workerJob && data.event === "execution_success") workerJob.stage = "Importing take";
+      void queueUi.refresh();
+    }
+    return;
+  }
   if (type === "h3take_project") {
     if (data.source === "render") void queueUi.refresh();
     if (data.folder !== state.folder || data.client === clientId) return;
@@ -17805,7 +17821,7 @@ async function renderTimelineClips(quality) {
         if (folder !== state.folder) return;
         // One batch, so the server can run the clips that share a model one after another.
         const ops = ready.map((c) => ({ op: "render", clip: c.id, quality, client_id: clientId }));
-        await postJson("/project/" + folder + "/ops", { ops });
+        await postJson("/project/" + folder + "/ops", { ops, distribute: true });
         const project = await api("/project/" + folder);
         if (folder === state.folder && !unsaved()) adopt(project);
       } catch (error) {

@@ -14,6 +14,8 @@ export function relativeTime(atSeconds, nowSeconds = Date.now() / 1000) {
 
 export function formatJobMeta(job, currentFolder = null) {
   const tags = [];
+  if (job.worker_port) tags.push("Worker :" + job.worker_port);
+  else if (job.worker_pool) tags.push("Primary GPU");
   if (job.kind === "comfyui") {
     tags.push("ComfyUI");
     return tags;
@@ -53,11 +55,14 @@ export function mergeQueueState(serverSnapshot, localJobs, runningJob, currentFo
     const local = locals.get(item.id);
     const clip = (!item.name || item.name === item.clip) && item.clip && clipLookup ? clipLookup(item.clip) : null;
     const isRunning = fallbackState === "running" || (runningJob && runningJob.id === item.id);
+    const waiting = item.worker_waiting ? "Waiting for worker" : item.worker_reconciling
+      ? (item.worker_unconfirmed ? "Checking worker submission" : "Checking worker result") : "";
     return {
       ...item,
+      worker_pool: Boolean(snap.worker_port),
       name: item.name || clip?.name || item.clip || "Render",
       state: isRunning ? "running" : fallbackState,
-      stage: local?.stage || (isRunning ? "Running" : "Waiting in queue"),
+      stage: waiting || local?.stage || (isRunning ? "Running" : "Waiting in queue"),
       step: local?.step || 0,
       max: local?.max || 0,
       progress: local?.progress || 0,
@@ -87,6 +92,8 @@ export function mergeQueueState(serverSnapshot, localJobs, runningJob, currentFo
       part: local.part,
       edit: Boolean(local.edit),
       upscaler: local.upscaler,
+      worker_port: local.worker?.port,
+      worker_pool: Boolean(snap.worker_port),
       sprite: spriteCfg ? { direction: spriteCfg.direction, camera: spriteCfg.camera, motion: spriteCfg.animation || spriteCfg.motion || "run" } : null,
       state: runningJob && runningJob.id === id ? "running" : "queued",
       stage: local.stage || (runningJob && runningJob.id === id ? "Running" : "Waiting in queue"),
@@ -104,7 +111,7 @@ export function mergeQueueState(serverSnapshot, localJobs, runningJob, currentFo
   return {
     running,
     pending,
-    history: Array.isArray(snap.history) ? snap.history : [],
+    history: Array.isArray(snap.history) ? snap.history.map((item) => ({ ...item, worker_pool: Boolean(snap.worker_port) })) : [],
   };
 }
 
@@ -136,7 +143,7 @@ export function summarizeQueue(merged) {
     parts.push(merged.pending[0].name + " · queued");
   }
   const extra = total - 1;
-  if (extra > 0) parts.push("+" + extra + " queued");
+  if (extra > 0) parts.push("+" + extra + (runningCount > 1 ? " more" : " queued"));
 
   const sumParts = [];
   if (runningCount) sumParts.push(runningCount + " running");
@@ -182,6 +189,7 @@ export function installQueue(editor) {
           running: Array.isArray(data.running) ? data.running : [],
           pending: Array.isArray(data.pending) ? data.pending : [],
           history: Array.isArray(data.history) ? data.history : [],
+          worker_port: data.worker_port,
         };
       }
       render();

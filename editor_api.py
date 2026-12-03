@@ -13,8 +13,9 @@ import tempfile
 import time
 import uuid
 from contextlib import asynccontextmanager
+from pathlib import Path
 
-from aiohttp import ClientError, web
+from aiohttp import ClientConnectorError, ClientError, ClientSession, ClientTimeout, WSMsgType, web
 
 import folder_paths
 
@@ -35,6 +36,7 @@ from . import patches as patching
 from . import hybrid
 from . import grading
 from . import video_edit
+from . import render_worker
 from . import project as store
 from .policy import editor_id, group_by_model
 
@@ -1962,11 +1964,11 @@ def comfy_base():
     return "%s://%s:%s" % (scheme, host, args.port)
 
 
-async def comfy(method, path, body=None):
-    import aiohttp
-
-    async with aiohttp.ClientSession() as session:
-        async with session.request(method, comfy_base() + path, json=body, ssl=False) as response:
+async def comfy(method, path, body=None, *, port=None):
+    base = comfy_base() if port is None else f"http://127.0.0.1:{port}"
+    options = {"timeout": ClientTimeout(total=3 if method == "GET" else 8)} if port is not None else {}
+    async with ClientSession(**options) as session:
+        async with session.request(method, base + path, json=body, ssl=False) as response:
             text = await response.text()
             try:
                 data = json.loads(text) if text else None
@@ -1990,6 +1992,20 @@ def own_nodes(graph):
     return out
 
 
+def prompt_id_from_response(status, data):
+    data = data or {}
+    if status != 200 or not data.get("prompt_id"):
+        error = data.get("error") or {}
+        message = (error.get("message") if isinstance(error, dict) else str(error)) or "ComfyUI refused the render"
+        for node, found in (data.get("node_errors") or {}).items():
+            for problem in found.get("errors", [])[:1]:
+                message = "%s. %s: %s %s" % (message, found.get("class_type", node), problem.get("message", ""),
+                                            problem.get("details", ""))
+            break
+        raise Refused(message.strip())
+    return data["prompt_id"]
+
+
 async def queue_prompt(graph, client_id=None):
     from . import nodes
 
@@ -2004,18 +2020,129 @@ async def queue_prompt(graph, client_id=None):
     payload = {"prompt": graph}
     if client_id:
         payload["client_id"] = client_id
-    status, data = await comfy("POST", "/prompt", payload)
-    data = data or {}
-    if status != 200 or not data.get("prompt_id"):
-        error = data.get("error") or {}
-        message = (error.get("message") if isinstance(error, dict) else str(error)) or "ComfyUI refused the render"
-        for node, found in (data.get("node_errors") or {}).items():
-            for problem in found.get("errors", [])[:1]:
-                message = "%s. %s: %s %s" % (message, found.get("class_type", node), problem.get("message", ""),
-                                            problem.get("details", ""))
-            break
-        raise Refused(message.strip())
-    return data["prompt_id"]
+    return prompt_id_from_response(*await comfy("POST", "/prompt", payload))
+
+
+WORKER_CLIENT = "h3-editor-worker-" + uuid.uuid4().hex
+WORKER_EVENTS = None
+BATCH_MODELS = {}
+
+
+def render_worker_config():
+    try:
+        port = int(os.environ.get("H3TAKE_WORKER_PORT", "0"))
+    except ValueError:
+        return None
+    output = os.environ.get("H3TAKE_WORKER_OUTPUT", "")
+    if not 1 <= port <= 65535 or not os.path.isabs(output):
+        return None
+    if comfy_base().endswith(f":{port}"):
+        return None
+    path = Path(output).resolve()
+    if path == Path(folder_paths.get_output_directory()).resolve():
+        return None
+    return port, path
+
+
+async def worker_queue(config):
+    """None means the worker's state is unknown, not that its queue is empty."""
+    if config is None:
+        return None
+    try:
+        status, data = await comfy("GET", "/queue", port=config[0])
+    except (ClientError, TimeoutError):
+        return None
+    if status != 200 or not isinstance(data, dict):
+        return None
+    running, pending = data.get("queue_running"), data.get("queue_pending")
+    if not isinstance(running, list) or not isinstance(pending, list):
+        return None
+    return running, pending
+
+
+async def worker_events(port):
+    """Forward job-scoped JSON events. Existing viewer previews stay on the local socket."""
+    endpoint = f"http://127.0.0.1:{port}/ws"
+    while True:
+        try:
+            async with ClientSession(timeout=ClientTimeout(total=None, sock_connect=4)) as session:
+                async with session.ws_connect(endpoint, params={"clientId": WORKER_CLIENT}, heartbeat=15) as socket:
+                    async for event in socket:
+                        if event.type != WSMsgType.TEXT:
+                            continue
+                        try:
+                            message = event.json()
+                        except ValueError:
+                            continue
+                        if not isinstance(message, dict):
+                            continue
+                        kind = message.get("type")
+                        data = message.get("data") or {}
+                        if isinstance(data, dict) and kind in ("execution_start", "progress", "execution_success", "execution_error",
+                                                               "execution_interrupted") and data.get("prompt_id"):
+                            broadcast("h3take_worker_progress", {"event": kind, "port": port, **data})
+        except (ClientError, TimeoutError):
+            pass
+        await asyncio.sleep(2)
+
+
+def ensure_worker_events(port):
+    global WORKER_EVENTS
+    if WORKER_EVENTS is None or WORKER_EVENTS.done():
+        WORKER_EVENTS = asyncio.create_task(worker_events(port))
+
+
+async def queue_batch_render(job, graph, client_id):
+    config = render_worker_config()
+    model = job.get("loads") or (job.get("models") or {}).get("unet")
+    if config is not None and job.get("quality") in ("draft", "final") and not (job.get("saved") or {}).get("sprite"):
+        remote = await worker_queue(config)
+        if remote is not None:
+            running, pending = comfy_queue()
+            local_count = len(running) + len(pending)
+            remote_count = len(remote[0]) + len(remote[1])
+            same_model = model and BATCH_MODELS.get(config[0]) == model and BATCH_MODELS.get(None) != model
+            if remote_count < local_count or (remote_count == local_count and same_model):
+                port, output = config
+                identifier = uuid.uuid4()
+                try:
+                    staged, files = await asyncio.to_thread(render_worker.stage_graph, own_nodes(graph),
+                                                            os.path.realpath(folder_paths.get_output_directory()),
+                                                            output, identifier.hex)
+                except (ValueError, OSError) as error:
+                    logging.info("H3 editor kept a render local because worker media could not be prepared: %s", error)
+                else:
+                    try:
+                        status, result = await comfy("POST", "/prompt", {"prompt": staged, "prompt_id": str(identifier),
+                                                     "client_id": WORKER_CLIENT}, port=port)
+                    except ClientConnectorError:
+                        status, result = 404, None
+                    except (ClientError, TimeoutError):
+                        status, result = 503, None
+                    if status in (400, 404, 422):
+                        # These responses reject the prompt before it can enter the worker's queue.
+                        logging.info("H3 editor worker %s rejected the graph (%s): %s", port, status,
+                                     result.get("error") if isinstance(result, dict) else "worker unavailable")
+                        await discard_worker_files(files, output)
+                    else:
+                        # A lost response may still have queued the job. Reconcile by the UUID we supplied.
+                        accepted = result.get("prompt_id") if isinstance(result, dict) and status == 200 else None
+                        job["id"] = accepted or str(identifier)
+                        job["worker"] = {"port": port, "files": files, "submitted_at": time.time(),
+                                         "acknowledged": bool(accepted)}
+                        if accepted:
+                            BATCH_MODELS[port] = model
+                        ensure_worker_events(port)
+                        return
+    job["id"] = await queue_prompt(graph, client_id)
+    BATCH_MODELS[None] = model
+
+
+async def discard_worker_files(files, output):
+    try:
+        await asyncio.to_thread(render_worker.discard_media, files, output)
+    except (OSError, ValueError):
+        logging.exception("H3 editor could not clean up worker media")
 
 
 def comfy_queue():
@@ -2086,6 +2213,8 @@ def _project_pending_lookup():
                 "edit": bool(job.get("edit")),
                 "audio_edit": bool(job.get("audio_edit")),
                 "upscaler": job.get("upscaler"),
+                "worker_port": (job.get("worker") or {}).get("port"),
+                "worker_unconfirmed": bool(job.get("worker") and not job["worker"].get("acknowledged")),
                 "sprite": {
                     "direction": sprite_cfg.get("direction"),
                     "camera": sprite_cfg.get("camera"),
@@ -2121,7 +2250,7 @@ def _reconcile_prop_jobs(active_ids):
         _record_queue_history({**meta, "state": state, "error": err})
 
 
-def build_queue_snapshot():
+def build_queue_snapshot(remote=None, worker_port=None):
     """Return ComfyUI's live running + pending queue enriched with H3 Editor project/prop metadata."""
     from server import PromptServer
 
@@ -2150,11 +2279,32 @@ def build_queue_snapshot():
             "position": position,
         }
 
+    running = [describe(e, "running", idx) for idx, e in enumerate(running_sorted)]
+    pending = [describe(e, "queued", idx + 1) for idx, e in enumerate(pending_sorted)]
+    remote_running, remote_pending = remote or ([], [])
+    visible = set(active_ids)
+    for rows, target, state in ((remote_running, running, "running"), (remote_pending, pending, "queued")):
+        for entry in sorted(rows, key=lambda e: e[0]):
+            info = lookup.get(entry[1])
+            if info and info.get("worker_port") == worker_port:
+                visible.add(entry[1])
+                target.append({**info, "state": state, "position": len(target) + 1})
+    for pid, info in lookup.items():
+        if info.get("worker_port") and pid not in visible:
+            pending.append({**info, "state": "queued", "position": len(pending) + 1,
+                            "worker_reconciling": True,
+                            "worker_waiting": remote is None or worker_port != info["worker_port"]})
     return {
-        "running": [describe(e, "running", idx) for idx, e in enumerate(running_sorted)],
-        "pending": [describe(e, "queued", idx + 1) for idx, e in enumerate(pending_sorted)],
+        "running": running,
+        "pending": pending,
         "history": list(QUEUE_HISTORY),
+        "worker_port": worker_port,
     }
+
+
+async def render_queue_snapshot():
+    config = render_worker_config()
+    return build_queue_snapshot(await worker_queue(config), config[0] if config else None)
 
 
 def sprite_export_fps(body):
@@ -3068,7 +3218,41 @@ async def sprite_prop(request):
 
 async def render_queue(request):
     """Live ComfyUI render queue enriched with H3 Editor project clips, sprites, props and recent history."""
-    return web.json_response(build_queue_snapshot())
+    return web.json_response(await render_queue_snapshot())
+
+
+async def cancel_worker_prompts(port, ids):
+    config = render_worker_config()
+    if config is None or config[0] != port:
+        raise Refused("The render worker is not configured. Restore it to cancel its jobs.")
+    try:
+        status, _ = await comfy("POST", "/queue", {"delete": ids}, port=port)
+        remote = await worker_queue(config)
+        if status != 200 or remote is None:
+            raise Refused("The render worker could not confirm cancellation.")
+        active = {entry[1] for entry in remote[0]}
+        for pid in active.intersection(ids):
+            status, _ = await comfy("POST", "/interrupt", {"prompt_id": pid}, port=port)
+            if status != 200:
+                raise Refused("The render worker could not interrupt this job.")
+    except (ClientError, TimeoutError) as error:
+        raise Refused("The render worker did not respond. Its jobs are still tracked.") from error
+
+
+async def discard_cancelled_worker_media(job):
+    worker = job.get("worker")
+    config = render_worker_config() if worker else None
+    if not config or worker["port"] != config[0]:
+        return
+    if not worker.get("acknowledged"):
+        await asyncio.sleep(30)
+    # An interrupted worker can still be reading its staged media during shutdown.
+    for _ in range(30):
+        remote = await worker_queue(config)
+        if remote is not None and not any(e[1] == job["id"] for rows in remote for e in rows):
+            await discard_worker_files(worker["files"], config[1])
+            return
+        await asyncio.sleep(2)
 
 
 async def cancel_queue(request):
@@ -3079,7 +3263,7 @@ async def cancel_queue(request):
         body = {}
     if not isinstance(body, dict):
         return refused("Send a cancellation target.")
-    snapshot = build_queue_snapshot()
+    snapshot = await render_queue_snapshot()
     job_id = body.get("id")
     scope = body.get("scope")
     if job_id:
@@ -3087,7 +3271,7 @@ async def cancel_queue(request):
         if not targets:
             return refused("That render is no longer in the queue.", 404)
     elif scope == "pending":
-        targets = list(snapshot["pending"])
+        targets = [item for item in snapshot["pending"] if not item.get("worker_reconciling")]
     elif scope == "all":
         targets = [*snapshot["pending"], *snapshot["running"]]
     elif scope == "project" and body.get("folder"):
@@ -3096,9 +3280,15 @@ async def cancel_queue(request):
     else:
         return refused("Specify id, or scope: pending, all, or project.")
 
-    ids = [item["id"] for item in targets]
-    if ids:
-        try:
+    ids = [item["id"] for item in targets if not item.get("worker_port")]
+    worker_ids = {}
+    for item in targets:
+        if item.get("worker_port"):
+            worker_ids.setdefault(item["worker_port"], []).append(item["id"])
+    try:
+        for port, selected in worker_ids.items():
+            await cancel_worker_prompts(port, selected)
+        if ids:
             status, _ = await comfy("POST", "/queue", {"delete": ids})
             if status != 200:
                 raise Refused("ComfyUI could not remove queued renders; try again")
@@ -3108,8 +3298,8 @@ async def cancel_queue(request):
                     status, _ = await comfy("POST", "/interrupt", {"prompt_id": item["id"]})
                     if status != 200:
                         raise Refused("ComfyUI could not interrupt the active render; try again")
-        except Refused as error:
-            return refused(plain(error), 502)
+    except Refused as error:
+        return refused(plain(error), 502)
 
     by_folder = {}
     for item in targets:
@@ -3124,14 +3314,17 @@ async def cancel_queue(request):
                 data = read_project(folder)
                 changed = False
                 for pid in folder_ids:
-                    if store.pop_pending(data, pid):
+                    job = store.pop_pending(data, pid)
+                    if job:
                         changed = True
+                        if job.get("worker"):
+                            asyncio.create_task(discard_cancelled_worker_media(job))
                 if changed:
                     commit(folder, data, "render", body.get("client_id"))
         except web.HTTPException:
             continue
 
-    return web.json_response({"cancelled": ids, "queue": build_queue_snapshot()})
+    return web.json_response({"cancelled": [item["id"] for item in targets], "queue": await render_queue_snapshot()})
 
 
 async def clear_queue_history(request):
@@ -3194,18 +3387,26 @@ def check_motion_cache(source_info, character, motion):
 
 
 async def start_render(data, folder, clip_id, quality, seed=None, client_id=None, detail=None, upscaler=None,
-                       patches=None, edit=None, part=None):
+                       patches=None, edit=None, part=None, distribute=False):
     """Queue one render. patches is the installed patch nodes, for a batch that has read them already."""
     job, graph = store.plan_render(data, folder, clip_id, quality or "draft", seed, available_models(), detail, upscaler,
                                    installed_patches() if patches is None else patches, edit, part=part,
                                    has_latents=take_has_latents, detect_style=detect_motion_style,
                                    check_cache=check_motion_cache)
-    job["id"] = await queue_prompt(graph, client_id)
+    if distribute:
+        await queue_batch_render(job, graph, client_id)
+    else:
+        job["id"] = await queue_prompt(graph, client_id)
     store.add_pending(data, job)
     return job
 
 
 async def stop_render(data, job):
+    if job.get("worker"):
+        await cancel_worker_prompts(job["worker"]["port"], [job["id"]])
+        store.pop_pending(data, job["id"])
+        asyncio.create_task(discard_cancelled_worker_media(job))
+        return
     running, _ = comfy_queue()
     if job["id"] in running:
         await comfy("POST", "/interrupt", {"prompt_id": job["id"]})
@@ -3220,22 +3421,33 @@ async def stop_renders(data, quality=None):
         raise ValueError("quality must be draft or final")
     jobs = [job for job in data.get("pending", [])
             if quality is None or (not job.get("audio_edit") and job.get("quality") == quality)]
-    ids = [job["id"] for job in jobs]
-    if not ids:
+    if not jobs:
         return []
-    status, _ = await comfy("POST", "/queue", {"delete": ids})
-    if status != 200:
-        raise Refused("ComfyUI could not remove the queued renders; try again")
-    # The running job can have changed during the delete request. Never interrupt a different project's job.
-    running, _ = comfy_queue()
-    for job_id in ids:
-        if job_id in running:
-            status, _ = await comfy("POST", "/interrupt", {"prompt_id": job_id})
-            if status != 200:
-                raise Refused("ComfyUI could not interrupt the render; try again")
-    for job_id in ids:
-        store.pop_pending(data, job_id)
-    return ids
+    worker_ids = {}
+    ids = []
+    for job in jobs:
+        if job.get("worker"):
+            worker_ids.setdefault(job["worker"]["port"], []).append(job["id"])
+        else:
+            ids.append(job["id"])
+    for port, selected in worker_ids.items():
+        await cancel_worker_prompts(port, selected)
+    if ids:
+        status, _ = await comfy("POST", "/queue", {"delete": ids})
+        if status != 200:
+            raise Refused("ComfyUI could not remove the queued renders; try again")
+        # The running job can have changed during the delete request.
+        running, _ = comfy_queue()
+        for job_id in ids:
+            if job_id in running:
+                status, _ = await comfy("POST", "/interrupt", {"prompt_id": job_id})
+                if status != 200:
+                    raise Refused("ComfyUI could not interrupt the render; try again")
+    for job in jobs:
+        store.pop_pending(data, job["id"])
+        if job.get("worker"):
+            asyncio.create_task(discard_cancelled_worker_media(job))
+    return [job["id"] for job in jobs]
 
 
 def find_job(data, body):
@@ -3284,7 +3496,7 @@ async def seed_hunt(request):
         jobs, problem = [], None
         try:
             for job, graph in plans:
-                job["id"] = await queue_prompt(graph, client)
+                await queue_batch_render(job, graph, client)
                 store.add_pending(data, job)
                 jobs.append(job)
         except Refused as error:
@@ -3315,7 +3527,10 @@ async def cancel(request):
             return refused(plain(error), 404)
         except (ValueError, Refused) as error:
             return refused(plain(error))
-        await stop_render(data, job)
+        try:
+            await stop_render(data, job)
+        except Refused as error:
+            return refused(plain(error), 502)
         commit(folder, data, "render", body.get("client_id"))
     return web.json_response({"cancelled": job["id"], "revision": data["revision"], "project": data})
 
@@ -3390,7 +3605,8 @@ async def operations(request):
             try:
                 if op["op"] == "render":
                     job = await start_render(work, folder, clip_id, op.get("quality"), op.get("seed"), op.get("client_id"),
-                                             op.get("detail"), op.get("upscaler"), patches, op.get("edit"), part=op.get("part"))
+                                             op.get("detail"), op.get("upscaler"), patches, op.get("edit"), part=op.get("part"),
+                                             distribute=body.get("distribute") is True)
                     results[index] = {"clip": clip_id, "job": job["id"], "take": job["take"]}
                 elif op["op"] == "make_refmod":
                     cast_id, name, graph = clip_id
@@ -3405,6 +3621,10 @@ async def operations(request):
                     results[index] = {"cancelled": job["id"]}
             except (ValueError, KeyError, Refused) as error:
                 problem = "operation %s (%s): %s" % (index + 1, op["op"], plain(error))
+                results[index] = {"error": problem}
+                break
+            except (ClientError, TimeoutError):
+                problem = "operation %s (%s): ComfyUI stopped responding." % (index + 1, op["op"])
                 results[index] = {"error": problem}
                 break
         if work != data:
@@ -4019,6 +4239,14 @@ def pending_folders():
     return found
 
 
+async def worker_history(port, prompt_id):
+    try:
+        status, result = await comfy("GET", f"/history/{uuid.UUID(prompt_id)}", port=port)
+    except (ClientError, TimeoutError, ValueError, TypeError):
+        return None
+    return result if status == 200 and isinstance(result, dict) else None
+
+
 async def watch_once():
     """Attach finished renders to their projects, and record the ones that failed."""
     from server import PromptServer
@@ -4030,6 +4258,10 @@ async def watch_once():
         return
     running, queued = comfy_queue()
     queue = PromptServer.instance.prompt_queue
+    config = render_worker_config()
+    remote = None
+    remote_read = False
+    remote_active = set()
     for folder in list(WATCHING["folders"]):
         try:
             data = read_project(folder)
@@ -4041,9 +4273,27 @@ async def watch_once():
             continue
         finished = []
         for job in data["pending"]:
-            if job.get("id") in running or job.get("id") in queued:
-                continue
-            entry = queue.get_history(prompt_id=job["id"]).get(job["id"])
+            worker = job.get("worker")
+            if worker:
+                if config is None or config[0] != worker.get("port"):
+                    continue
+                if not remote_read:
+                    remote = await worker_queue(config)
+                    remote_read = True
+                    if remote is not None:
+                        remote_active = {row[1] for rows in remote for row in rows}
+                if remote is None or job["id"] in remote_active:
+                    continue
+                history = await worker_history(config[0], job["id"])
+                if history is None:
+                    continue
+                entry = history.get(job["id"])
+                if entry is None and (not worker.get("acknowledged") or time.time() - worker["submitted_at"] < 30):
+                    continue
+            else:
+                if job.get("id") in running or job.get("id") in queued:
+                    continue
+                entry = queue.get_history(prompt_id=job["id"]).get(job["id"])
             file = saved_file(entry)
             sheets = ((entry or {}).get("outputs") or {}).get("211", {}).get("sprite")
             expects_sheet = not job.get("edit") and not job.get("audio_edit") and (job.get("saved") or {}).get("sprite") is not None
@@ -4051,6 +4301,10 @@ async def watch_once():
                 finished.append((job, None, None, failure(entry)))
                 continue
             try:
+                if worker:
+                    file = await asyncio.to_thread(render_worker.collect_media, worker["files"],
+                                                   os.path.realpath(folder_paths.get_output_directory()),
+                                                   config[1], file, entry)
                 path = output_path(file.get("subfolder"), file["filename"])
                 if job.get("splice"):
                     path = await assemble_splice(path, job["splice"])
@@ -4071,6 +4325,14 @@ async def watch_once():
                 finished.append((job, file, info, None))
             except web.HTTPException as error:
                 finished.append((job, None, None, "The render saved a file that cannot be read: %s" % error.text))
+            except OSError:
+                if not worker:
+                    raise
+                logging.exception("H3 editor will retry reading the worker render %s", job["id"])
+            except ValueError as error:
+                if not worker:
+                    raise
+                finished.append((job, None, None, "Could not import the worker render: %s" % error))
         if not finished:
             continue
         async with lock(folder):
@@ -4102,12 +4364,16 @@ async def watch_once():
                     "seed": job.get("seed"),
                     "seed_hunt": bool(job.get("seed_hunt")),
                     "audio_edit": bool(job.get("audio_edit")),
+                    "worker_port": (job.get("worker") or {}).get("port"),
                     "size": job.get("size"),
                     "frames": (info or {}).get("frames") or job.get("frames"),
                     "state": "failed" if message else "done",
                     "error": message,
                 })
             commit(folder, data, "render")
+        for job, _, _, _ in finished:
+            if job.get("worker") and config:
+                await discard_worker_files(job["worker"]["files"], config[1])
 
 
 async def watch_forever():
