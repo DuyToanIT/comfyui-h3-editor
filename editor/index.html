@@ -695,7 +695,65 @@
     <div class="exporter-body">
       <label class="choice"><span>Mode</span><select id="voiceLabMode"><option value="design">Voice design</option><option value="clone">Voice clone</option></select></label>
       <label class="field"><span>Text to speak</span><textarea id="voiceLabText" rows="3" maxlength="600" required autofocus></textarea></label>
-      <label class="field" id="voiceLabDesign"><span>Voice traits</span><input id="voiceLabTraits" maxlength="200" placeholder="male, young adult, low pitch"></label>
+      <fieldset id="voiceLabDesign" class="voice-traits">
+        <legend>Voice traits</legend>
+        <div class="voice-trait-grid">
+          <label class="choice"><span>Gender</span><select>
+            <option value="">Any</option>
+            <option value="female" data-zh="女">Female</option>
+            <option value="male" data-zh="男">Male</option>
+          </select></label>
+          <label class="choice"><span>Age</span><select>
+            <option value="">Any</option>
+            <option value="child" data-zh="儿童">Child</option>
+            <option value="teenager" data-zh="少年">Teenager</option>
+            <option value="young adult" data-zh="青年">Young adult</option>
+            <option value="middle-aged" data-zh="中年">Middle-aged</option>
+            <option value="elderly" data-zh="老年">Elderly</option>
+          </select></label>
+          <label class="choice"><span>Pitch</span><select>
+            <option value="">Any</option>
+            <option value="very low pitch" data-zh="极低音调">Very low</option>
+            <option value="low pitch" data-zh="低音调">Low</option>
+            <option value="moderate pitch" data-zh="中音调">Moderate</option>
+            <option value="high pitch" data-zh="高音调">High</option>
+            <option value="very high pitch" data-zh="极高音调">Very high</option>
+          </select></label>
+          <label class="choice"><span>Delivery</span><select>
+            <option value="">Default</option>
+            <option value="whisper" data-zh="耳语">Whisper</option>
+          </select></label>
+          <label class="choice"><span>Accent or dialect</span><select id="voiceLabAccent">
+            <option value="">Any</option>
+            <optgroup label="Accents">
+              <option value="american accent">American</option>
+              <option value="australian accent">Australian</option>
+              <option value="british accent">British</option>
+              <option value="canadian accent">Canadian</option>
+              <option value="chinese accent">Chinese</option>
+              <option value="indian accent">Indian</option>
+              <option value="japanese accent">Japanese</option>
+              <option value="korean accent">Korean</option>
+              <option value="portuguese accent">Portuguese</option>
+              <option value="russian accent">Russian</option>
+            </optgroup>
+            <optgroup label="Chinese dialects" lang="zh">
+              <option>东北话</option>
+              <option>云南话</option>
+              <option>四川话</option>
+              <option>宁夏话</option>
+              <option>桂林话</option>
+              <option>河南话</option>
+              <option>济南话</option>
+              <option>甘肃话</option>
+              <option>石家庄话</option>
+              <option>贵州话</option>
+              <option>陕西话</option>
+              <option>青岛话</option>
+            </optgroup>
+          </select></label>
+        </div>
+      </fieldset>
       <div id="voiceLabClone" hidden>
         <label class="field"><span>Reference audio</span><input id="voiceLabReference" type="file" accept="audio/*,.wav,.mp3,.flac,.m4a,.ogg,.opus,.aac"></label>
         <p id="voiceLabReferenceHint" class="hint"></p>

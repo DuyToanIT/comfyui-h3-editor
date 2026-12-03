@@ -1404,6 +1404,11 @@ dialog.keys.cast-lightbox[open] { display: flex; flex-direction: column; }
 .check input { width: 16px; height: 16px; margin: 0; }
 .exporter .hint { margin: 0 0 12px; min-height: 19px; }
 .exporter .hint.bad { color: var(--danger); }
+.voice-traits { min-width: 0; margin: 0 0 12px; padding: 0; border: 0; }
+.voice-traits legend { margin-bottom: 6px; padding: 0; }
+.voice-trait-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 175px), 1fr)); gap: 8px 12px; }
+.voice-trait-grid .choice { margin: 0; }
+.voice-trait-grid .choice:last-child { grid-column: 1 / -1; }
 .exporter-foot { display: flex; align-items: center; gap: 10px; padding: 12px 20px 16px; border-top: 1px solid var(--line); }
 .packer-lead { margin: 0 0 14px; color: var(--muted); }
 .packer-lead b { color: var(--text); font-weight: 600; }

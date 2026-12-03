@@ -848,7 +848,6 @@ let voiceLabSession = null;
 function syncVoiceLabMode() {
   const clone = $("voiceLabMode").value === "clone";
   $("voiceLabDesign").hidden = clone;
-  $("voiceLabTraits").required = !clone;
   $("voiceLabClone").hidden = !clone;
   $("voiceLabTranscript").required = clone;
   $("voiceLabReference").required = clone && !voiceLabSession?.hasVoice;
@@ -894,18 +893,29 @@ $("voiceLabForm").addEventListener("submit", async (event) => {
   if (!session || button.disabled) return;
   const current = () => voiceLabSession === session && state.folder === session.folder;
   const status = $("voiceLabStatus");
+  const body = { mode: $("voiceLabMode").value, text: $("voiceLabText").value, client_id: clientId };
+  if (body.mode === "design") {
+    const traits = $("voiceLabDesign");
+    const chinese = $("voiceLabAccent").selectedOptions[0].parentElement.lang === "zh";
+    body.instruct = Array.from(traits.querySelectorAll("option:checked"), (option) =>
+      chinese ? option.dataset.zh || option.value : option.value
+    ).filter(Boolean).join(chinese ? "，" : ", ");
+    if (!body.instruct) {
+      status.textContent = "Choose at least one voice trait.";
+      traits.querySelector("select").focus();
+      return;
+    }
+  }
   button.disabled = true;
   $("voiceLabUse").hidden = true;
   $("voiceLabPreview").hidden = true;
   $("voiceLabPreview").pause();
   session.voice = null;
-  const body = { mode: $("voiceLabMode").value, text: $("voiceLabText").value, client_id: clientId };
   const endpoint = "/project/" + encodeURIComponent(session.folder) + "/voice-lab";
   try {
     await flush();
     if (!current()) return;
-    if (body.mode === "design") body.instruct = $("voiceLabTraits").value;
-    else {
+    if (body.mode === "clone") {
       body.transcript = $("voiceLabTranscript").value;
       const sample = $("voiceLabReference").files[0];
       if (sample) {
